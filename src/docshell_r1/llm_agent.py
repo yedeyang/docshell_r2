@@ -1,0 +1,648 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import requests
+
+from docshell_r1.actions import ACTION_NAMES, Action, ActionParser
+from docshell_r1.episode import EpisodeWorkspace
+from docshell_r1.schema import AgentResult, AgentTurn, EvidenceRef, ToolObservation
+from docshell_r1.tools import ToolExecutor, parse_evidence_ref
+from docshell_r1.workspace import DocumentWorkspace
+
+
+SYSTEM_PROMPT = """You are DocShell-R1, an auditable document QA agent. You solve questions over a PDF rendered into a small repo-like workspace by issuing ONE typed action per turn. Every answer must be grounded in evidence you fetched.
+
+# Workspace
+- Read-only document tree: overview.md, manifest.json, pages/p{NNNN}/{page.png, text.md, regions.json, regions/<region_id>.<ext>}, thumbs/, crops/.
+- Writable episode tree (your scratchpad): blackboard.json, evidence_notes.jsonl, scratch/*.py, trace.json, final.json.
+- Page IDs are 1-based. Region IDs look like "p<page>_r<idx>" (e.g. "p3_r2"). Evidence refs are strings: "p<page>" or "p<page>:<region_id>".
+
+# Modality
+You are a TEXT-ONLY model. You cannot see images. CROP / READ_CROP / EXTRACT_CHART do NOT give you visual content. For figures/charts/tables rely on captions, surrounding paragraphs, and EXTRACT_TABLE markdown.
+
+(NOTE: this paragraph is overridden by SYSTEM_PROMPT_VISION when vision_enabled=True.)
+
+# Recommended pattern
+SEARCH_TEXT(query) -> READ_PAGE(top_hit) -> LIST_REGIONS(page) -> READ_REGION(...) or EXTRACT_TABLE(region) -> MAKE_NOTE(snippet, refs) -> optional VERIFY / VERIFY_COMPLETENESS -> FINAL(answer, refs).
+Avoid: looping READ_PAGE on the same page; using CROP/READ_CROP for content; writing scratch/*.py for arithmetic that PYTHON can do.
+
+# Tool catalog
+Each entry: signature -> output shape ; description ; tips & constraints.
+
+## Filesystem (document workspace, read-only)
+
+LIST_DIR(path=".") -> {path, entries:[{name, path, type, size}]}
+  List one directory of the document workspace. Use to discover the page/region tree.
+
+READ_FILE(path, start_line=None, end_line=None) -> {path, start_line, end_line, text, truncated}
+  Read a UTF-8 text file, optionally a line range. Caps at 8000 chars per call (paginate via start_line/end_line if truncated=true).
+  Common targets: "overview.md", "pages/p{NNNN}/text.md", "pages/p{NNNN}/regions/<region_id>.md".
+
+GREP(pattern, path=".", file_glob=None, max_results=50, case_sensitive=False) -> {pattern, results:[{path, line, text}]}
+  Regex search across workspace text files (skips images/PDFs). Cheaper than reading many pages when you have a distinctive term (number, method name).
+
+## Filesystem (episode workspace, writable)
+
+WRITE_FILE(path, content, overwrite=True) -> {path, bytes}
+  Write into the episode root or `scratch/` only. Use for intermediate scripts; for evidence prefer MAKE_NOTE.
+
+RUN_PYTHON_FILE(path, timeout_s=10) -> {path, returncode, stdout, stderr, output_path}
+  Execute a `.py` you wrote under `scratch/`. 10s timeout. Output also persisted to scratch/<name>.out.
+
+PATCH_FILE(path, old, new) -> {path, diff}
+  Replace one occurrence of `old` (must be unique in the file) with `new`. Episode files only.
+
+## Document search / regions
+
+SEARCH_TEXT(query, top_k=5) -> {results:[{page_id, score, snippet}]}
+  Lexical keyword ranking over all page texts. Your first move when you don't know which page is relevant. Use a SHORT distinctive query (phrase or rare term), not the full question.
+
+RETRIEVE_PAGE(query, top_k=5) -> identical to SEARCH_TEXT in v1
+  Alias. Do NOT call both for the same query; pick one.
+
+READ_PAGE(page_id) -> {page_id, image_path, text, snippet, regions}
+  Return the FULL text of one page plus its region list. NO pagination on this tool. If the page is too long, use READ_FILE("pages/p<NNNN>/text.md", start_line=..., end_line=...) instead.
+
+LIST_REGIONS(page_id, region_type=None) -> {page_id, regions:[{region_id, page_id, kind, bbox, text, score}]}
+  region_type filter is one of {"text","table","figure","chart"}. Use this to find a table/figure id WITHOUT re-reading the whole page.
+
+READ_REGION(region_id) -> {region_id, page_id, kind, bbox, text, score}
+  Read one region's text directly. region_id format: "p<page>_r<idx>".
+
+## Image / table / chart
+
+CROP(page_id, bbox_or_region_id) -> {page_id, bbox, crop_path}
+  Render a 2x PNG from the original PDF. bbox_or_region_id is either a region id (str) or [x0, y0, x1, y1] in PDF points. PNG saved to crops/. You cannot see it — only useful when a downstream VLM step will consume it.
+
+READ_CROP(crop_path) -> {crop_path, width, height, mode}
+  Returns image METADATA only (width / height / mode). Does NOT return pixels; you cannot inspect visual content with it. Skip unless you need the dimensions.
+
+EXTRACT_TABLE(page_id_or_region_id) -> {page_id, region_id, markdown, raw_text}
+  Best-effort markdown table from a region (or the page's table-ish text). Prefer passing a region_id of kind="table" — feeding a whole page often yields noisy output.
+
+EXTRACT_CHART(page_id_or_region_id, target=None) -> {page_id, region_id, target, description, data}
+  v1 stub: returns chart/figure caption text; `data` is ALWAYS []. Do not expect numeric series extraction.
+
+## Reasoning / scratchpad
+
+PYTHON(code) -> {stdout, locals}
+  Tiny sandbox: only abs / min / max / sum / len / round / sorted / range / float / int / str / print plus the `math` module. NO imports, NO file I/O. Use for arithmetic on numbers you already extracted from the text. For anything bigger, WRITE_FILE("scratch/foo.py", ...) then RUN_PYTHON_FILE.
+
+MAKE_NOTE(content, evidence_refs, note_type="evidence", confidence=0.5) -> {note_id, content, refs, note_type, confidence}
+  Append a structured evidence note (persisted to evidence_notes.jsonl and the blackboard). evidence_refs items are "p<page>" or "p<page>:<region_id>" strings. WRITE A NOTE for every key piece of evidence — downstream SFT/RL training reads these notes, and VERIFY_COMPLETENESS counts them.
+
+## Verification / termination
+
+VERIFY(answer, evidence_refs) -> {supported, support_score, evidence_chars, evidence_preview}
+  Token-overlap heuristic: "supported"=true iff support_score >= 0.35 (or answer < 4 chars). Coarse — treat as a sanity check before FINAL, not as ground truth.
+
+VERIFY_CLAIM(claim, evidence_refs) -> same shape as VERIFY, plus persists the claim to the blackboard
+  Use when you want to record a sub-claim (a partial finding) before composing the FINAL answer.
+
+VERIFY_COMPLETENESS(question, evidence_refs=None, notes=None) -> {complete, coverage, note_count, evidence_ref_count, missing_hint}
+  Coarse coverage check before FINAL. "complete" iff coverage >= 0.35 AND (notes present OR refs present). If complete=false, do at least one more SEARCH_TEXT / READ_PAGE round before finalizing.
+
+ABSTAIN(reason, checked_refs=None) -> TERMINAL {reason, checked_refs, unanswerable: true}
+  Use only when the document genuinely lacks the answer AFTER thorough search.
+
+FINAL(answer, evidence_refs=None, confidence=0.0, unanswerable=False) -> TERMINAL
+  MUST be your last action. Always cite evidence_refs. If unsure, give a best-effort answer rather than "" — empty answers score 0 on every criterion. For unanswerable questions, use FINAL(answer="<short reason>", evidence_refs=[...], unanswerable=True).
+
+# Response protocol
+Each turn: write a short reasoning sentence or two, then exactly ONE action inside a fenced block tagged `action`:
+
+```action
+READ_PAGE(3)
+```
+
+Rules:
+- Arguments must be valid Python literals. Use double-quoted strings.
+- One action per turn. The next turn shows the observation.
+- Always cite evidence_refs as ["p3"] or ["p3:p3_r2"], never as raw ints.
+- End with FINAL(...). Be terse in reasoning; let the actions speak.
+"""
+
+# Vision-enabled variant: replaces the Modality section to enable image observations.
+SYSTEM_PROMPT_VISION = SYSTEM_PROMPT.replace(
+    "# Modality\nYou are a TEXT-ONLY model. You cannot see images. CROP / READ_CROP / EXTRACT_CHART do NOT give you visual content. For figures/charts/tables rely on captions, surrounding paragraphs, and EXTRACT_TABLE markdown.\n\n(NOTE: this paragraph is overridden by SYSTEM_PROMPT_VISION when vision_enabled=True.)",
+    """# Modality
+You ARE a multimodal model with vision. When you call CROP, READ_CROP, EXTRACT_TABLE, or EXTRACT_CHART, the resulting region/page is rendered as a PNG and attached to the next observation — you will literally see the image. Use this aggressively for:
+  - image-rendered tables (numbers visible only as pixels)
+  - charts / figures (bars, lines, scatter)
+  - equations / schematics
+
+# Recommended pattern for visual content
+SEARCH_TEXT(query) -> LIST_REGIONS(page_id, region_type="table"/"figure"/"chart")
+  -> CROP(page_id, region_id)      # next observation contains the image
+  -> describe what you see in the figure/table
+  -> MAKE_NOTE("<your description with exact numbers/labels>", evidence_refs=["p<page>:<region_id>"])
+  -> FINAL(answer, refs)
+
+Important: PyMuPDF text extraction misses image-rendered tables and chart pixel content. If a question asks for a specific number, plot value, or table cell, prefer CROP over reading text alone."""
+)
+
+
+@dataclass
+class LLMConfig:
+    model: str = "deepseek-chat"
+    api_base: str = "https://api.deepseek.com/v1"
+    api_key_env: str = "DEEPSEEK_API_KEY"
+    temperature: float = 0.2
+    max_tokens: int = 1024
+    timeout_s: int = 120
+    max_retries: int = 3
+    retry_backoff_s: float = 2.0
+    # Vision mode: when True, _format_observation emits list-of-blocks with
+    # base64 image_url blocks for any tool payload that exposes "image_paths".
+    vision_enabled: bool = False
+    image_max_dim: int = 1568          # downscale cap (px) per image
+    max_images_per_obs: int = 2        # cap images per single observation
+    max_images_per_episode: int = 40   # hard ceiling per question (cost guard)
+
+
+class LLMDocShellAgent:
+    """LLM-driven agent that drives the same 22 typed tools as the heuristic pilot."""
+
+    def __init__(
+        self,
+        workspace: DocumentWorkspace,
+        episode: EpisodeWorkspace | None = None,
+        config: LLMConfig | None = None,
+        max_steps: int = 16,
+        max_obs_chars: int = 3000,
+    ):
+        self.workspace = workspace
+        self.episode = episode or EpisodeWorkspace.create(workspace.root / "_episode_default")
+        self.executor = ToolExecutor(workspace, self.episode)
+        self.parser = ActionParser()
+        self.config = config or LLMConfig()
+        self.max_steps = max_steps
+        self.max_obs_chars = max_obs_chars
+        self._image_budget = self.config.max_images_per_episode  # decrement as we attach images
+        self._api_key = os.environ.get(self.config.api_key_env, "").strip()
+        if not self._api_key:
+            raise RuntimeError(
+                f"Missing API key. Set env var ${self.config.api_key_env} before running."
+            )
+
+    def answer(self, question: str) -> AgentResult:
+        turns: list[AgentTurn] = []
+        evidence_refs: list[EvidenceRef] = []
+
+        overview_preview = self._read_overview_preview()
+        sys_prompt = SYSTEM_PROMPT_VISION if self.config.vision_enabled else SYSTEM_PROMPT
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": sys_prompt},
+            {
+                "role": "user",
+                "content": self._initial_user_prompt(question, overview_preview),
+            },
+        ]
+
+        final_action: Action | None = None
+        final_obs: ToolObservation | None = None
+        answer = ""
+        unanswerable = False
+        confidence = 0.0
+
+        for step in range(self.max_steps):
+            reply = self._chat(messages)
+            messages.append({"role": "assistant", "content": reply})
+            thought, action_str = self._split_thought_and_action(reply)
+
+            if action_str is None:
+                error_msg = (
+                    "PROTOCOL ERROR: no action found in your reply. "
+                    "You must include exactly one ```action ... ``` block."
+                )
+                messages.append({"role": "user", "content": error_msg})
+                turns.append(
+                    AgentTurn(
+                        thought=thought or "(no action emitted)",
+                        action="<missing>",
+                        observation=ToolObservation(action="<missing>", ok=False, payload={}, error=error_msg),
+                    )
+                )
+                continue
+
+            try:
+                parsed_action = self.parser.parse(action_str)
+            except Exception:
+                parsed_action = None
+
+            # Cycle detection: skip if the model is repeating itself.
+            # Bypass for terminal actions (FINAL/ABSTAIN) so the model can always exit.
+            is_terminal = parsed_action is not None and parsed_action.name in {"FINAL", "ABSTAIN"}
+            if not is_terminal:
+                canonical = parsed_action.to_call() if parsed_action is not None else action_str.strip()
+                cycle_len = self._detect_cycle(turns, canonical)
+                if cycle_len is not None:
+                    warning = self._stagnation_message(cycle_len, turns)
+                    messages.append({"role": "user", "content": warning})
+                    turns.append(
+                        AgentTurn(
+                            thought=thought or "(action suppressed: cycle detected)",
+                            action=action_str,
+                            observation=ToolObservation(
+                                action=action_str,
+                                ok=False,
+                                payload={"cycle_len": cycle_len},
+                                error=f"Cycle of length {cycle_len} detected; action not executed.",
+                            ),
+                        )
+                    )
+                    continue
+
+            obs = self.executor.execute_call(action_str)
+            turns.append(AgentTurn(thought=thought, action=action_str, observation=obs))
+
+            if is_terminal:
+                final_action = parsed_action
+                final_obs = obs
+                break
+
+            messages.append({"role": "user", "content": self._format_observation(obs)})
+
+        if final_action is None:
+            # Budget exhausted without a terminal action. Synthesize a best-effort FINAL from
+            # accumulated evidence so the answer is non-empty (judge gives 0 to empty strings).
+            evidence_refs = self._collect_evidence_refs(turns)
+            best_answer = self._synthesize_best_effort(turns)
+            forced_call = (
+                f"FINAL({best_answer!r}, {[ref.key() for ref in evidence_refs]!r}, 0.2, False)"
+            )
+            obs = self.executor.execute_call(forced_call)
+            try:
+                final_action = self.parser.parse(forced_call)
+            except Exception:
+                final_action = None
+            final_obs = obs
+            turns.append(
+                AgentTurn(
+                    thought="Step budget exhausted; forcing FINAL with best-effort synthesis from collected evidence.",
+                    action=forced_call,
+                    observation=obs,
+                )
+            )
+
+        if final_action is not None and final_obs is not None and final_obs.ok:
+            payload = final_obs.payload
+            answer = str(payload.get("answer", ""))
+            unanswerable = bool(payload.get("unanswerable", unanswerable))
+            confidence = float(payload.get("confidence", 0.0))
+            evidence_refs = [
+                EvidenceRef.from_json(ref) for ref in payload.get("evidence_refs", [])
+            ]
+        if not evidence_refs:
+            evidence_refs = self._collect_evidence_refs(turns)
+
+        result = AgentResult(
+            question=question,
+            answer=answer,
+            evidence_refs=evidence_refs,
+            confidence=confidence,
+            unanswerable=unanswerable,
+            turns=turns,
+        )
+        self.episode.file("trace.json").write_text(
+            json.dumps(result.to_json(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self.episode.file("final.json").write_text(
+            json.dumps(
+                {
+                    "answer": answer,
+                    "evidence_refs": [ref.to_json() for ref in evidence_refs],
+                    "confidence": confidence,
+                    "unanswerable": unanswerable,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return result
+
+    def _initial_user_prompt(self, question: str, overview_preview: str) -> str:
+        page_count = self.workspace.manifest.page_count
+        return (
+            f"# Question\n{question}\n\n"
+            f"# Document\n- pages: {page_count}\n- manifest: manifest.json\n\n"
+            f"# overview.md (first lines)\n{overview_preview}\n\n"
+            "Start by selecting one action."
+        )
+
+    def _read_overview_preview(self, max_chars: int = 1500) -> str:
+        path = self.workspace.root / "overview.md"
+        if not path.exists():
+            return "(no overview.md found)"
+        text = path.read_text(encoding="utf-8", errors="replace")
+        return text[:max_chars]
+
+    def _split_thought_and_action(self, reply: str) -> tuple[str, str | None]:
+        action_str = self._extract_action(reply)
+        if action_str is None:
+            return reply.strip(), None
+        # Thought = the reply with the last action block removed.
+        thought = re.sub(r"```(?:action)?\s*[\s\S]*?```", "", reply, flags=re.MULTILINE).strip()
+        return thought or "(action only)", action_str
+
+    def _extract_action(self, reply: str) -> str | None:
+        # Prefer fenced blocks tagged action (or any fence whose body parses as an action).
+        fence_re = re.compile(r"```(?:action)?\s*\n?([\s\S]*?)```", re.MULTILINE)
+        matches = fence_re.findall(reply)
+        for body in reversed(matches):
+            body = body.strip()
+            if self._looks_like_action(body):
+                return body
+        # Fallback: scan the whole reply for the LAST balanced NAME(...) call.
+        name_re = re.compile(r"\b(" + "|".join(ACTION_NAMES) + r")\s*\(")
+        last: str | None = None
+        for m in name_re.finditer(reply):
+            candidate = self._take_balanced_call(reply, m.start())
+            if candidate and self._looks_like_action(candidate):
+                last = candidate
+        return last
+
+    @staticmethod
+    def _take_balanced_call(text: str, start: int) -> str | None:
+        open_idx = text.find("(", start)
+        if open_idx == -1:
+            return None
+        depth = 0
+        in_str: str | None = None
+        i = open_idx
+        while i < len(text):
+            ch = text[i]
+            if in_str:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            else:
+                if ch in ("'", '"'):
+                    in_str = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        return text[start : i + 1].strip()
+            i += 1
+        return None
+
+    @staticmethod
+    def _looks_like_action(text: str) -> bool:
+        if not text:
+            return False
+        head = text.split("(", 1)[0].strip()
+        return head in ACTION_NAMES and text.rstrip().endswith(")")
+
+    def _format_observation(self, obs: ToolObservation) -> Any:
+        """Return either a str (text mode) or a list-of-blocks (vision mode).
+
+        Vision mode reads `obs.payload["image_paths"]` (if present and non-empty)
+        and attaches each PNG as an `image_url` block, downscaled to
+        `config.image_max_dim` and capped per `max_images_per_obs` /
+        `max_images_per_episode`.
+        """
+        if obs.ok:
+            body = json.dumps(obs.payload, ensure_ascii=False)
+            if len(body) > self.max_obs_chars:
+                body = body[: self.max_obs_chars] + f"  ... [truncated {len(body) - self.max_obs_chars} chars]"
+            text = f"OBSERVATION (ok=True) for {obs.action}:\n{body}"
+        else:
+            text = f"OBSERVATION (ok=False) for {obs.action}:\n{obs.error}"
+
+        if not self.config.vision_enabled:
+            return text
+
+        # Vision mode: harvest image_paths from payload
+        paths: list[str] = []
+        if obs.ok and isinstance(obs.payload, dict):
+            ip = obs.payload.get("image_paths") or []
+            if isinstance(ip, list):
+                paths = [str(p) for p in ip if p]
+        # caps
+        paths = paths[: self.config.max_images_per_obs]
+        if self._image_budget <= 0:
+            paths = []
+        else:
+            paths = paths[: self._image_budget]
+
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        for p in paths:
+            blk = self._image_to_block(p)
+            if blk is not None:
+                blocks.append(blk)
+                self._image_budget -= 1
+        return blocks if len(blocks) > 1 else text  # fall back to str if no image attached
+
+    def _image_to_block(self, path: str) -> dict[str, Any] | None:
+        """Read a PNG/JPEG file, downscale to image_max_dim, base64-encode → image_url block."""
+        try:
+            from PIL import Image  # local import to keep base lib light when text-only
+        except ImportError:
+            return None
+        try:
+            p = Path(path)
+            if not p.is_file():
+                return None
+            img = Image.open(p)
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            max_dim = max(img.size)
+            cap = self.config.image_max_dim
+            if max_dim > cap:
+                ratio = cap / max_dim
+                img = img.resize((int(img.size[0] * ratio), int(img.size[1] * ratio)))
+            buf = io.BytesIO()
+            img.save(buf, format="PNG", optimize=True)
+            b64 = base64.b64encode(buf.getvalue()).decode()
+            return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
+        except Exception:
+            return None
+
+    def _canonical_action(self, action_str: str) -> str:
+        """Normalize an action string so 'SEARCH_TEXT(\"x\", 5)' and 'SEARCH_TEXT('x', 5)' compare equal."""
+        try:
+            return self.parser.parse(action_str).to_call()
+        except Exception:
+            return action_str.strip()
+
+    def _detect_cycle(self, turns: list[AgentTurn], next_canonical: str) -> int | None:
+        """Return cycle length L (1, 2, or 3) if the sequence [prev_L..., next] forms an L-cycle.
+
+        L=1: next action identical to the immediately previous one.
+        L=2: last 3 actions are [X, Y, X] and next would be Y.
+        L=3: last 5 actions are [X, Y, Z, X, Y] and next would be Z.
+        Only considers actions that actually executed (skips suppressed/missing).
+        """
+        executed = [self._canonical_action(t.action) for t in turns if t.action != "<missing>" and not (
+            t.observation.payload.get("cycle_len") if isinstance(t.observation.payload, dict) else False
+        )]
+        seq = executed + [next_canonical]
+        n = len(seq)
+        # L=1: aa
+        if n >= 2 and seq[-1] == seq[-2]:
+            return 1
+        # L=2: abab
+        if n >= 4 and seq[-1] == seq[-3] and seq[-2] == seq[-4]:
+            return 2
+        # L=3: abcabc
+        if n >= 6 and seq[-1] == seq[-4] and seq[-2] == seq[-5] and seq[-3] == seq[-6]:
+            return 3
+        return None
+
+    def _stagnation_message(self, cycle_len: int, turns: list[AgentTurn]) -> str:
+        """Build a strong nudge listing concrete evidence the model already has."""
+        refs = self._collect_evidence_refs(turns)
+        ref_list = ", ".join(r.key() for r in refs) or "(none yet — you may need to call FINAL with unanswerable=True)"
+        notes: list[str] = []
+        for t in turns:
+            head = t.action.split("(", 1)[0]
+            payload = t.observation.payload if isinstance(t.observation.payload, dict) else {}
+            if head == "MAKE_NOTE" and t.observation.ok:
+                c = str(payload.get("content", "")).strip()
+                if c:
+                    notes.append(f"  - {c[:200]}")
+        notes_block = "\n".join(notes) if notes else "  (no MAKE_NOTE entries yet)"
+        return (
+            f"STAGNATION DETECTED (cycle length {cycle_len}): your last actions repeat without producing new evidence.\n"
+            f"The action you just emitted has been SUPPRESSED.\n\n"
+            f"Evidence pages/regions you have already inspected: {ref_list}\n"
+            f"Notes you have already made:\n{notes_block}\n\n"
+            f"You must either:\n"
+            f"  (a) call FINAL(answer, evidence_refs, confidence, unanswerable=False) with a best-effort answer based on the evidence above, OR\n"
+            f"  (b) issue a DIFFERENT action that is NOT one of your recent actions (try READ_PAGE on a page you haven't read, LIST_REGIONS, or EXTRACT_TABLE).\n"
+            f"Do NOT repeat any action you have already used in the last 5 turns."
+        )
+
+    def _collect_evidence_refs(self, turns: list[AgentTurn]) -> list[EvidenceRef]:
+        refs: list[EvidenceRef] = []
+        seen: set[str] = set()
+        for turn in turns:
+            payload = turn.observation.payload
+            if isinstance(payload, dict) and "cycle_len" in payload:
+                continue  # suppressed action contributes no evidence
+            page_id = payload.get("page_id")
+            region_id = payload.get("region_id") if isinstance(payload, dict) else None
+            if isinstance(page_id, int):
+                ref = EvidenceRef(page_id=page_id, region_id=region_id if isinstance(region_id, str) else None)
+                k = ref.key()
+                if k not in seen:
+                    seen.add(k)
+                    refs.append(ref)
+        return refs
+
+    def _synthesize_best_effort(self, turns: list[AgentTurn], max_chars: int = 1200) -> str:
+        """Build a non-empty answer from accumulated evidence when the agent ran out of steps.
+
+        Priority (best -> worst):
+          1. MAKE_NOTE contents (model's own structured summaries).
+          2. EXTRACT_TABLE markdown (model dug into a table region).
+          3. READ_REGION text (model read a specific region).
+          4. READ_PAGE snippet (lighter; broader, less focused).
+          5. SEARCH_TEXT top snippet (worst case; just a hit).
+        Walk turns in reverse so the most recent evidence dominates.
+        """
+        notes: list[str] = []
+        tables: list[str] = []
+        regions: list[str] = []
+        pages: list[str] = []
+        searches: list[str] = []
+
+        for turn in reversed(turns):
+            obs = turn.observation
+            if not obs.ok:
+                continue
+            head = turn.action.split("(", 1)[0]
+            payload = obs.payload if isinstance(obs.payload, dict) else {}
+            if head == "MAKE_NOTE":
+                c = str(payload.get("content", "")).strip()
+                if c:
+                    notes.append(c)
+            elif head == "EXTRACT_TABLE":
+                md = str(payload.get("markdown", "") or payload.get("raw_text", "")).strip()
+                if md:
+                    tables.append(md)
+            elif head == "READ_REGION":
+                t = str(payload.get("text", "")).strip()
+                if t:
+                    regions.append(t)
+            elif head == "READ_PAGE":
+                snip = str(payload.get("snippet", "") or payload.get("text", "")).strip()
+                if snip:
+                    pages.append(snip)
+            elif head == "SEARCH_TEXT" or head == "RETRIEVE_PAGE":
+                hits = payload.get("results", [])
+                if isinstance(hits, list) and hits:
+                    top = hits[0]
+                    if isinstance(top, dict):
+                        s = str(top.get("snippet", "")).strip()
+                        if s:
+                            searches.append(s)
+
+        chunks: list[str] = []
+        # Preserve recency order within each tier; tier order is priority.
+        for src in (notes, tables, regions, pages, searches):
+            for piece in src:
+                if not chunks or piece not in "\n\n".join(chunks):
+                    chunks.append(piece)
+                if sum(len(c) for c in chunks) >= max_chars:
+                    break
+            if sum(len(c) for c in chunks) >= max_chars:
+                break
+
+        if not chunks:
+            return "(no evidence collected before step budget exhausted)"
+        body = "\n\n".join(chunks)
+        if len(body) > max_chars:
+            body = body[:max_chars].rstrip() + " ..."
+        return body
+
+    def _chat(self, messages: list[dict[str, str]]) -> str:
+        url = self.config.api_base.rstrip("/") + "/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        body = {
+            "model": self.config.model,
+            "messages": messages,
+            "stream": False,
+        }
+        # GPT-5 family (and other reasoning models) use a different param surface
+        # than chat models: max_completion_tokens replaces max_tokens, temperature
+        # is rejected, and a reasoning_effort knob controls hidden chain-of-thought tokens.
+        model_lc = (self.config.model or "").lower()
+        is_reasoning = model_lc.startswith("gpt-5") or model_lc.startswith("o1") or model_lc.startswith("o3") or model_lc.startswith("o4")
+        if is_reasoning:
+            body["max_completion_tokens"] = self.config.max_tokens
+            body["reasoning_effort"] = "minimal"
+        else:
+            body["max_tokens"] = self.config.max_tokens
+            body["temperature"] = self.config.temperature
+        last_err: Exception | None = None
+        for attempt in range(self.config.max_retries):
+            try:
+                resp = requests.post(url, headers=headers, json=body, timeout=self.config.timeout_s)
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:500]}")
+                data = resp.json()
+                return data["choices"][0]["message"]["content"]
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                if attempt < self.config.max_retries - 1:
+                    time.sleep(self.config.retry_backoff_s * (attempt + 1))
+        raise RuntimeError(f"DeepSeek API call failed after retries: {last_err}")

@@ -1,0 +1,2 @@
+[console_scripts]
+docshell-r1 = docshell_r1.cli:main

@@ -1,0 +1,543 @@
+from __future__ import annotations
+
+import contextlib
+import difflib
+import io
+import json
+import math
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import fitz
+from PIL import Image
+
+from docshell_r1.actions import Action, ActionParser
+from docshell_r1.episode import EpisodeWorkspace
+from docshell_r1.schema import AgentBlackboard, EvidenceNote, EvidenceRef, ToolObservation
+from docshell_r1.text import best_snippet, keyword_score, normalize_answer
+from docshell_r1.workspace import DocumentWorkspace
+
+
+class ToolExecutor:
+    def __init__(self, workspace: DocumentWorkspace, episode: EpisodeWorkspace | None = None):
+        self.workspace = workspace
+        self.episode = episode or EpisodeWorkspace.create(workspace.root / "_episode_default")
+        self.parser = ActionParser()
+
+    def execute_call(self, call: str) -> ToolObservation:
+        try:
+            parsed = self.parser.parse(call)
+            return self.execute(parsed)
+        except Exception as exc:  # noqa: BLE001 - tool errors must be serializable.
+            return ToolObservation(action=call, ok=False, payload={}, error=str(exc))
+
+    def execute(self, action: Action) -> ToolObservation:
+        try:
+            handler = getattr(self, f"_tool_{action.name.lower()}")
+            payload = handler(*action.args, **action.kwargs)
+            return ToolObservation(action=action.to_call(), ok=True, payload=payload)
+        except Exception as exc:  # noqa: BLE001
+            return ToolObservation(action=action.to_call(), ok=False, payload={}, error=str(exc))
+
+    def _tool_list_dir(self, path: str = ".") -> dict[str, Any]:
+        target = self.workspace.safe_path(path)
+        if not target.is_dir():
+            raise ValueError(f"Not a directory: {path}")
+        entries = []
+        for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name)):
+            entries.append(
+                {
+                    "name": child.name,
+                    "path": str(child.relative_to(self.workspace.root)),
+                    "type": "dir" if child.is_dir() else "file",
+                    "size": child.stat().st_size if child.is_file() else None,
+                }
+            )
+        return {"path": str(target.relative_to(self.workspace.root)), "entries": entries}
+
+    def _tool_read_file(
+        self,
+        path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        max_chars: int = 8000,
+    ) -> dict[str, Any]:
+        target = self.workspace.safe_path(path)
+        if not target.is_file():
+            raise ValueError(f"Not a file: {path}")
+        text = target.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        start = 1 if start_line is None else max(1, int(start_line))
+        end = len(lines) if end_line is None else min(len(lines), int(end_line))
+        selected = "\n".join(lines[start - 1:end])
+        truncated = len(selected) > max_chars
+        if truncated:
+            selected = selected[:max_chars]
+        return {
+            "path": str(target.relative_to(self.workspace.root)),
+            "start_line": start,
+            "end_line": end,
+            "text": selected,
+            "truncated": truncated,
+        }
+
+    def _tool_grep(
+        self,
+        pattern: str,
+        path: str = ".",
+        file_glob: str | None = None,
+        max_results: int = 50,
+        case_sensitive: bool = False,
+    ) -> dict[str, Any]:
+        root = self.workspace.safe_path(path)
+        flags = 0 if case_sensitive else re.IGNORECASE
+        regex = re.compile(pattern, flags)
+        results = []
+        files = [root] if root.is_file() else [p for p in root.rglob("*") if p.is_file()]
+        for file_path in files:
+            if file_glob and not file_path.match(file_glob):
+                continue
+            if _is_binary_file(file_path):
+                continue
+            try:
+                lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line_no, line in enumerate(lines, start=1):
+                if regex.search(line):
+                    results.append(
+                        {
+                            "path": str(file_path.relative_to(self.workspace.root)),
+                            "line": line_no,
+                            "text": line[:500],
+                        }
+                    )
+                    if len(results) >= max_results:
+                        return {"pattern": pattern, "results": results}
+        return {"pattern": pattern, "results": results}
+
+    def _tool_write_file(self, path: str, content: str, overwrite: bool = True) -> dict[str, Any]:
+        target = self.episode.safe_path(path)
+        if "scratch" not in target.relative_to(self.episode.root).parts and target.parent != self.episode.root:
+            raise ValueError("WRITE_FILE is restricted to the episode root and scratch/")
+        if target.exists() and not overwrite:
+            raise ValueError(f"File exists and overwrite=False: {path}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return {"path": str(target.relative_to(self.episode.root)), "bytes": len(content.encode("utf-8"))}
+
+    def _tool_run_python_file(self, path: str, timeout_s: int = 10) -> dict[str, Any]:
+        target = self.episode.safe_path(path)
+        if target.suffix != ".py":
+            raise ValueError("RUN_PYTHON_FILE only accepts .py files")
+        if "scratch" not in target.relative_to(self.episode.root).parts:
+            raise ValueError("RUN_PYTHON_FILE is restricted to scratch/")
+        proc = subprocess.run(
+            ["python", str(target)],
+            cwd=self.episode.root,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        output_path = self.episode.safe_path(Path("scratch") / f"{target.stem}.out")
+        output_path.write_text(proc.stdout + proc.stderr, encoding="utf-8")
+        return {
+            "path": str(target.relative_to(self.episode.root)),
+            "returncode": proc.returncode,
+            "stdout": proc.stdout[-4000:],
+            "stderr": proc.stderr[-4000:],
+            "output_path": str(output_path.relative_to(self.episode.root)),
+        }
+
+    def _tool_patch_file(self, path: str, old: str, new: str) -> dict[str, Any]:
+        target = self.episode.safe_path(path)
+        if "scratch" not in target.relative_to(self.episode.root).parts and target.parent != self.episode.root:
+            raise ValueError("PATCH_FILE is restricted to the episode root and scratch/")
+        text = target.read_text(encoding="utf-8")
+        if old not in text:
+            raise ValueError("old text not found")
+        updated = text.replace(old, new, 1)
+        diff = "\n".join(
+            difflib.unified_diff(
+                text.splitlines(),
+                updated.splitlines(),
+                fromfile=str(target),
+                tofile=str(target),
+                lineterm="",
+            )
+        )
+        target.write_text(updated, encoding="utf-8")
+        return {"path": str(target.relative_to(self.episode.root)), "diff": diff}
+
+    def _tool_search_text(self, query: str, top_k: int = 5) -> dict[str, Any]:
+        scored = []
+        for page in self.workspace.iter_pages():
+            score = keyword_score(query, page.text)
+            if score > 0:
+                scored.append(
+                    {
+                        "page_id": page.page_id,
+                        "score": score,
+                        "snippet": best_snippet(page.text, query),
+                    }
+                )
+        scored.sort(key=lambda item: item["score"], reverse=True)
+        return {"results": scored[: int(top_k)]}
+
+    def _tool_retrieve_page(self, query: str, top_k: int = 5) -> dict[str, Any]:
+        # v1 infrastructure retriever: lexical page scoring. This is explicitly
+        # not a contribution; it only supplies coarse candidates for tool use.
+        return self._tool_search_text(query, top_k)
+
+    def _tool_read_page(self, page_id: int) -> dict[str, Any]:
+        page = self.workspace.pages[int(page_id)]
+        image_path = str(self.workspace.page_path(page.page_id))
+        return {
+            "page_id": page.page_id,
+            "image_path": image_path,
+            "image_paths": [image_path],
+            "text": page.text,
+            "snippet": page.snippet(1200),
+            "regions": [r.to_json() for r in page.regions],
+        }
+
+    def _tool_list_regions(self, page_id: int, region_type: str | None = None) -> dict[str, Any]:
+        page = self.workspace.pages[int(page_id)]
+        regions = page.regions
+        if region_type:
+            regions = [region for region in regions if region.kind == region_type]
+        return {"page_id": page.page_id, "regions": [r.to_json() for r in regions]}
+
+    def _tool_read_region(self, region_id: str) -> dict[str, Any]:
+        if region_id not in self.workspace.regions:
+            raise ValueError(f"Unknown region id: {region_id}")
+        region = self.workspace.regions[region_id]
+        out = region.to_json()
+        # Render the region as a crop so vision-enabled agents can see it
+        try:
+            crop_meta = self._tool_crop(region.page_id, region.region_id)
+            if crop_meta.get("crop_path"):
+                out["image_paths"] = [crop_meta["crop_path"]]
+        except Exception:
+            pass
+        return out
+
+    def _tool_crop(self, page_id: int, bbox_or_region_id: Any) -> dict[str, Any]:
+        page_id = int(page_id)
+        bbox = self._resolve_bbox(page_id, bbox_or_region_id)
+        out_dir = self.workspace.root / "crops"
+        out_dir.mkdir(exist_ok=True)
+        crop_path = out_dir / f"page_{page_id:04d}_{_bbox_slug(bbox)}.png"
+
+        # Use original PDF coordinates so crops are geometrically faithful.
+        doc = fitz.open(self.workspace.manifest.pdf_path)
+        page = doc[page_id - 1]
+        rect = fitz.Rect(*bbox)
+        pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), clip=rect, alpha=False)
+        pix.save(crop_path)
+        return {
+            "page_id": page_id,
+            "bbox": list(bbox),
+            "crop_path": str(crop_path),
+            "image_paths": [str(crop_path)],
+        }
+
+    def _tool_read_crop(self, crop_path: str) -> dict[str, Any]:
+        try:
+            target = self.workspace.safe_path(crop_path)
+        except ValueError:
+            target = self.episode.safe_path(crop_path)
+        if not target.is_file():
+            raise ValueError(f"Crop not found: {crop_path}")
+        with Image.open(target) as img:
+            return {
+                "crop_path": _relative_to_known_root(target, self.workspace.root, self.episode.root),
+                "width": img.width,
+                "height": img.height,
+                "mode": img.mode,
+                "image_paths": [str(target)],
+            }
+
+    def _tool_extract_table(self, page_id_or_region_id: Any) -> dict[str, Any]:
+        image_paths: list[str] = []
+        if isinstance(page_id_or_region_id, str) and page_id_or_region_id in self.workspace.regions:
+            region = self.workspace.regions[page_id_or_region_id]
+            text = region.text
+            page_id = region.page_id
+            region_id = region.region_id
+            try:
+                crop_meta = self._tool_crop(region.page_id, region.region_id)
+                if crop_meta.get("crop_path"):
+                    image_paths = [crop_meta["crop_path"]]
+            except Exception:
+                pass
+        else:
+            page_id = int(page_id_or_region_id)
+            region_id = None
+            page = self.workspace.pages[page_id]
+            table_regions = [r for r in page.regions if r.kind == "table"]
+            text = "\n\n".join(r.text for r in table_regions) if table_regions else page.text
+            # Crop the first table region if present
+            if table_regions:
+                try:
+                    crop_meta = self._tool_crop(page_id, table_regions[0].region_id)
+                    if crop_meta.get("crop_path"):
+                        image_paths = [crop_meta["crop_path"]]
+                except Exception:
+                    pass
+        markdown = tableish_text_to_markdown(text)
+        out = {
+            "page_id": page_id,
+            "region_id": region_id,
+            "markdown": markdown,
+            "raw_text": text,
+        }
+        if image_paths:
+            out["image_paths"] = image_paths
+        return out
+
+    def _tool_extract_chart(self, page_id_or_region_id: Any, target: str | None = None) -> dict[str, Any]:
+        # Vision-aware: attach the chart/figure region image so a multimodal
+        # agent can describe it directly. Text-only callers see the caption.
+        image_paths: list[str] = []
+        if isinstance(page_id_or_region_id, str) and page_id_or_region_id in self.workspace.regions:
+            region = self.workspace.regions[page_id_or_region_id]
+            try:
+                crop_meta = self._tool_crop(region.page_id, region.region_id)
+                if crop_meta.get("crop_path"):
+                    image_paths = [crop_meta["crop_path"]]
+            except Exception:
+                pass
+            out = {
+                "page_id": region.page_id,
+                "region_id": region.region_id,
+                "target": target,
+                "description": region.text,
+                "data": [],
+            }
+        else:
+            page = self.workspace.pages[int(page_id_or_region_id)]
+            candidates = [r for r in page.regions if r.kind in {"chart", "figure"}]
+            if candidates:
+                try:
+                    crop_meta = self._tool_crop(page.page_id, candidates[0].region_id)
+                    if crop_meta.get("crop_path"):
+                        image_paths = [crop_meta["crop_path"]]
+                except Exception:
+                    pass
+            out = {
+                "page_id": page.page_id,
+                "region_id": candidates[0].region_id if candidates else None,
+                "target": target,
+                "description": candidates[0].text if candidates else page.snippet(800),
+                "data": [],
+            }
+        if image_paths:
+            out["image_paths"] = image_paths
+        return out
+
+    def _tool_python(self, code: str) -> dict[str, Any]:
+        safe_globals = {
+            "__builtins__": {
+                "abs": abs,
+                "min": min,
+                "max": max,
+                "sum": sum,
+                "len": len,
+                "round": round,
+                "sorted": sorted,
+                "range": range,
+                "float": float,
+                "int": int,
+                "str": str,
+                "print": print,
+            },
+            "math": math,
+        }
+        stdout = io.StringIO()
+        locals_dict: dict[str, Any] = {}
+        with contextlib.redirect_stdout(stdout):
+            exec(code, safe_globals, locals_dict)  # noqa: S102 - intentionally sandbox-lite for local deterministic math.
+        return {
+            "stdout": stdout.getvalue(),
+            "locals": _jsonable(locals_dict),
+        }
+
+    def _tool_verify(self, answer: str, evidence_refs: list[Any]) -> dict[str, Any]:
+        refs = [parse_evidence_ref(ref) for ref in evidence_refs]
+        evidence_text = "\n".join(self._evidence_text(ref) for ref in refs)
+        answer_tokens = set(normalize_answer(answer).split())
+        evidence_tokens = set(normalize_answer(evidence_text).split())
+        if not answer_tokens:
+            support = 0.0
+        else:
+            support = len(answer_tokens & evidence_tokens) / len(answer_tokens)
+        return {
+            "supported": support >= 0.35 or len(answer) < 4,
+            "support_score": support,
+            "evidence_chars": len(evidence_text),
+            "evidence_preview": evidence_text[:1200],
+        }
+
+    def _tool_make_note(
+        self,
+        content: str,
+        evidence_refs: list[Any],
+        note_type: str = "evidence",
+        confidence: float = 0.5,
+    ) -> dict[str, Any]:
+        refs = [parse_evidence_ref(ref) for ref in evidence_refs]
+        note_path = self.episode.file("evidence_notes.jsonl")
+        note_id = f"n{_count_jsonl(note_path) + 1}"
+        note = EvidenceNote(note_id=note_id, content=content, refs=refs, note_type=note_type, confidence=float(confidence))
+        with note_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(note.to_json(), ensure_ascii=False) + "\n")
+        blackboard = self.episode.load_blackboard()
+        blackboard.evidence_notes.append(note)
+        self.episode.save_blackboard(blackboard)
+        return note.to_json()
+
+    def _tool_verify_claim(self, claim: str, evidence_refs: list[Any]) -> dict[str, Any]:
+        obs = self._tool_verify(claim, evidence_refs)
+        blackboard = self.episode.load_blackboard()
+        blackboard.claims.append(
+            {
+                "claim": claim,
+                "refs": [parse_evidence_ref(ref).to_json() for ref in evidence_refs],
+                "verified": obs["supported"],
+                "support_score": obs["support_score"],
+            }
+        )
+        self.episode.save_blackboard(blackboard)
+        return obs
+
+    def _tool_verify_completeness(
+        self,
+        question: str,
+        evidence_refs: list[Any] | None = None,
+        notes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        blackboard = self.episode.load_blackboard()
+        note_texts = [note.content for note in blackboard.evidence_notes]
+        if notes:
+            note_texts.extend(notes)
+        refs = [parse_evidence_ref(ref) for ref in (evidence_refs or [])]
+        evidence_text = "\n".join(self._evidence_text(ref) for ref in refs)
+        combined = "\n".join([*note_texts, evidence_text])
+        q_tokens = set(normalize_answer(question).split())
+        e_tokens = set(normalize_answer(combined).split())
+        coverage = len(q_tokens & e_tokens) / max(1, len(q_tokens))
+        has_note = bool(note_texts)
+        complete = coverage >= 0.35 and (has_note or bool(refs))
+        return {
+            "complete": complete,
+            "coverage": coverage,
+            "note_count": len(note_texts),
+            "evidence_ref_count": len(refs),
+            "missing_hint": "" if complete else "More evidence may be needed before FINAL.",
+        }
+
+    def _tool_abstain(self, reason: str, checked_refs: list[Any] | None = None) -> dict[str, Any]:
+        refs = [parse_evidence_ref(ref).to_json() for ref in (checked_refs or [])]
+        return {"reason": reason, "checked_refs": refs, "unanswerable": True}
+
+    def _tool_final(
+        self,
+        answer: str,
+        evidence_refs: list[Any] | None = None,
+        confidence: float = 0.0,
+        unanswerable: bool = False,
+    ) -> dict[str, Any]:
+        refs = [parse_evidence_ref(ref).to_json() for ref in (evidence_refs or [])]
+        return {
+            "answer": answer,
+            "evidence_refs": refs,
+            "confidence": float(confidence),
+            "unanswerable": bool(unanswerable),
+        }
+
+    def _resolve_bbox(self, page_id: int, bbox_or_region_id: Any) -> tuple[float, float, float, float]:
+        if isinstance(bbox_or_region_id, str):
+            if bbox_or_region_id not in self.workspace.regions:
+                raise ValueError(f"Unknown region id: {bbox_or_region_id}")
+            region = self.workspace.regions[bbox_or_region_id]
+            if region.page_id != page_id:
+                raise ValueError(f"Region {bbox_or_region_id} is on page {region.page_id}, not {page_id}")
+            return region.bbox
+        if isinstance(bbox_or_region_id, (list, tuple)) and len(bbox_or_region_id) == 4:
+            return tuple(float(x) for x in bbox_or_region_id)  # type: ignore[return-value]
+        raise ValueError("bbox_or_region_id must be a region id or [x0, y0, x1, y1]")
+
+    def _evidence_text(self, ref: EvidenceRef) -> str:
+        if ref.region_id and ref.region_id in self.workspace.regions:
+            return self.workspace.regions[ref.region_id].text
+        return self.workspace.pages[ref.page_id].text
+
+
+def parse_evidence_ref(value: Any) -> EvidenceRef:
+    if isinstance(value, EvidenceRef):
+        return value
+    if isinstance(value, dict):
+        return EvidenceRef.from_json(value)
+    if isinstance(value, int):
+        return EvidenceRef(page_id=value)
+    if isinstance(value, str):
+        match = re.match(r"^p?(\d+)(?::([A-Za-z0-9_]+))?$", value.strip())
+        if match:
+            return EvidenceRef(page_id=int(match.group(1)), region_id=match.group(2))
+    raise ValueError(f"Cannot parse evidence ref: {value!r}")
+
+
+def tableish_text_to_markdown(text: str) -> str:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    rows = []
+    for line in lines:
+        parts = re.split(r"\s{2,}|\t+| \| ", line)
+        parts = [p.strip() for p in parts if p.strip()]
+        if len(parts) >= 2:
+            rows.append(parts)
+    if not rows:
+        return text.strip()
+    width = max(len(row) for row in rows)
+    padded = [row + [""] * (width - len(row)) for row in rows]
+    header = "| " + " | ".join(padded[0]) + " |"
+    sep = "| " + " | ".join(["---"] * width) + " |"
+    body = ["| " + " | ".join(row) + " |" for row in padded[1:]]
+    return "\n".join([header, sep, *body])
+
+
+def _bbox_slug(bbox: tuple[float, float, float, float]) -> str:
+    return "_".join(str(int(x)) for x in bbox)
+
+
+def _jsonable(data: dict[str, Any]) -> dict[str, Any]:
+    result = {}
+    for key, value in data.items():
+        try:
+            json.dumps(value)
+            result[key] = value
+        except TypeError:
+            result[key] = repr(value)
+    return result
+
+
+def _is_binary_file(path: Path) -> bool:
+    return path.suffix.lower() in {".png", ".jpg", ".jpeg", ".pdf", ".bin", ".pt", ".npy"}
+
+
+def _count_jsonl(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+
+
+def _relative_to_known_root(path: Path, *roots: Path) -> str:
+    for root in roots:
+        try:
+            return str(path.relative_to(root))
+        except ValueError:
+            continue
+    return str(path)

@@ -1,0 +1,4 @@
+runs/
+.conda/
+*.pyc
+__pycache__/
