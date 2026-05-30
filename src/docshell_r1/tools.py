@@ -263,6 +263,7 @@ class ToolExecutor:
 
     def _tool_extract_table(self, page_id_or_region_id: Any) -> dict[str, Any]:
         image_paths: list[str] = []
+        mineru_markdown: str | None = None
         if isinstance(page_id_or_region_id, str) and page_id_or_region_id in self.workspace.regions:
             region = self.workspace.regions[page_id_or_region_id]
             text = region.text
@@ -280,6 +281,10 @@ class ToolExecutor:
             page = self.workspace.pages[page_id]
             table_regions = [r for r in page.regions if r.kind == "table"]
             text = "\n\n".join(r.text for r in table_regions) if table_regions else page.text
+            mineru_tables = self._mineru_tables_for_page(page_id)
+            if mineru_tables:
+                mineru_markdown = "\n\n".join(mineru_tables)
+                text = mineru_markdown
             # Crop the first table region if present
             if table_regions:
                 try:
@@ -288,7 +293,7 @@ class ToolExecutor:
                         image_paths = [crop_meta["crop_path"]]
                 except Exception:
                     pass
-        markdown = tableish_text_to_markdown(text)
+        markdown = mineru_markdown if mineru_markdown is not None else tableish_text_to_markdown(text)
         out = {
             "page_id": page_id,
             "region_id": region_id,
@@ -297,6 +302,21 @@ class ToolExecutor:
         }
         if image_paths:
             out["image_paths"] = image_paths
+        return out
+
+    def _mineru_tables_for_page(self, page_id: int) -> list[str]:
+        tables_dir = self.workspace.root / "mineru" / "tables"
+        if not tables_dir.is_dir():
+            return []
+        out: list[str] = []
+        page_marker = f"- page: {page_id}"
+        for path in sorted(tables_dir.glob("table_*.md")):
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if page_marker in text:
+                out.append(text)
         return out
 
     def _tool_extract_chart(self, page_id_or_region_id: Any, target: str | None = None) -> dict[str, Any]:
@@ -441,8 +461,16 @@ class ToolExecutor:
         }
 
     def _tool_abstain(self, reason: str, checked_refs: list[Any] | None = None) -> dict[str, Any]:
-        refs = [parse_evidence_ref(ref).to_json() for ref in (checked_refs or [])]
-        return {"reason": reason, "checked_refs": refs, "unanswerable": True}
+        refs, invalid_refs = parse_evidence_refs(checked_refs or [], strict=False)
+        payload = {
+            "answer": reason,
+            "reason": reason,
+            "checked_refs": [ref.to_json() for ref in refs],
+            "unanswerable": True,
+        }
+        if invalid_refs:
+            payload["invalid_evidence_refs"] = invalid_refs
+        return payload
 
     def _tool_final(
         self,
@@ -451,13 +479,16 @@ class ToolExecutor:
         confidence: float = 0.0,
         unanswerable: bool = False,
     ) -> dict[str, Any]:
-        refs = [parse_evidence_ref(ref).to_json() for ref in (evidence_refs or [])]
-        return {
+        refs, invalid_refs = parse_evidence_refs(evidence_refs or [], strict=False)
+        payload = {
             "answer": answer,
-            "evidence_refs": refs,
+            "evidence_refs": [ref.to_json() for ref in refs],
             "confidence": float(confidence),
             "unanswerable": bool(unanswerable),
         }
+        if invalid_refs:
+            payload["invalid_evidence_refs"] = invalid_refs
+        return payload
 
     def _resolve_bbox(self, page_id: int, bbox_or_region_id: Any) -> tuple[float, float, float, float]:
         if isinstance(bbox_or_region_id, str):
@@ -489,6 +520,19 @@ def parse_evidence_ref(value: Any) -> EvidenceRef:
         if match:
             return EvidenceRef(page_id=int(match.group(1)), region_id=match.group(2))
     raise ValueError(f"Cannot parse evidence ref: {value!r}")
+
+
+def parse_evidence_refs(values: list[Any], strict: bool = True) -> tuple[list[EvidenceRef], list[str]]:
+    refs: list[EvidenceRef] = []
+    invalid_refs: list[str] = []
+    for value in values:
+        try:
+            refs.append(parse_evidence_ref(value))
+        except ValueError:
+            if strict:
+                raise
+            invalid_refs.append(str(value))
+    return refs, invalid_refs
 
 
 def tableish_text_to_markdown(text: str) -> str:

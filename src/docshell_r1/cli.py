@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+from html import unescape
+from html.parser import HTMLParser
 import json
-import re
+import shutil
 import sys
 import threading
 import time
@@ -11,8 +13,15 @@ from pathlib import Path
 
 from docshell_r1.agent import HeuristicDocShellAgent
 from docshell_r1.episode import EpisodeWorkspace
+from docshell_r1.hybrid_selector import Candidate, HybridSelector, candidate_from_agent
 from docshell_r1.llm_agent import LLMConfig, LLMDocShellAgent
 from docshell_r1.metrics import exact_match, token_f1
+from docshell_r1.mineru_answerer import (
+    MinerUMarkdownAnswerer,
+    extract_mineru_snippets,
+    mineru_markdown_path,
+)
+from docshell_r1.prc_answers import normalize_answer_for_category
 from docshell_r1.rewards import dense_reward
 from docshell_r1.sft import export_heuristic_sft
 from docshell_r1.tools import ToolExecutor
@@ -70,6 +79,24 @@ def main() -> None:
     batch.add_argument("--skip-existing", action="store_true", help="Skip (id, part_idx) already present in --out.")
     batch.add_argument("--categories", default="", help="Comma-separated category whitelist; empty = all.")
     batch.add_argument("--concurrency", type=int, default=1, help="Number of parallel question workers (sequential if 1).")
+    batch.add_argument(
+        "--answer-strategy",
+        choices=["docshell", "vanilla-mineru", "hybrid-mineru"],
+        default="docshell",
+        help="Answering strategy. Default preserves the original docshell agent path.",
+    )
+    batch.add_argument(
+        "--hybrid-selector",
+        choices=["heuristic", "llm"],
+        default="llm",
+        help="For --answer-strategy hybrid-mineru: choose candidate by heuristic or LLM selector.",
+    )
+    batch.add_argument(
+        "--hybrid-snippet-chars",
+        type=int,
+        default=6000,
+        help="Max MinerU snippet characters supplied to the hybrid selector.",
+    )
     _add_agent_flags(batch)
 
     args = parser.parse_args()
@@ -195,20 +222,19 @@ def _run_batch_prc(args: argparse.Namespace) -> None:
             return
 
         episode = EpisodeWorkspace.create(episode_dir)
-        agent = _make_agent(args, ws, episode)
         agent_question = _augment_question_for_category(question, category)
 
         t0 = time.time()
         try:
-            result = agent.answer(agent_question)
+            result_answer = _answer_prc_item(args, ws, episode, mineru_root, paper_id, question, agent_question, category)
         except Exception as exc:  # noqa: BLE001
             emit(lambda f: _emit_prc_row(f, paper_id, part_idx, question, category, gen_answer="", error=f"answer: {exc}"))
             _bump(counter, counter_lock, total, paper_id, part_idx, category, status=f"ANSWER FAIL: {exc}", elapsed=time.time() - t0, turns=0)
             return
         elapsed = time.time() - t0
-        gen_answer = _normalize_answer_for_category(result.answer, category)
+        gen_answer = normalize_answer_for_category(result_answer["answer"], category)
         emit(lambda f: _emit_prc_row(f, paper_id, part_idx, question, category, gen_answer=gen_answer))
-        _bump(counter, counter_lock, total, paper_id, part_idx, category, status="OK", elapsed=elapsed, turns=len(result.turns))
+        _bump(counter, counter_lock, total, paper_id, part_idx, category, status="OK", elapsed=elapsed, turns=int(result_answer.get("turns", 0)))
 
     with out_path.open("a", encoding="utf-8") as out_f:
         if args.concurrency <= 1:
@@ -274,15 +300,277 @@ def _load_done_keys(out_path: Path) -> set[tuple[str, int]]:
     return done
 
 
+def _answer_prc_item(
+    args: argparse.Namespace,
+    ws: DocumentWorkspace,
+    episode: EpisodeWorkspace,
+    mineru_root: Path,
+    paper_id: str,
+    question: str,
+    agent_question: str,
+    category: str,
+) -> dict:
+    strategy = getattr(args, "answer_strategy", "docshell")
+    if strategy == "docshell":
+        agent = _make_agent(args, ws, episode)
+        result = agent.answer(agent_question)
+        return {"answer": result.answer, "turns": len(result.turns)}
+
+    config = _llm_config_from_args(args)
+    md_path = mineru_markdown_path(mineru_root, paper_id)
+
+    if strategy == "vanilla-mineru":
+        vanilla = MinerUMarkdownAnswerer(config).answer_file(md_path, question, category)
+        _write_final_json(episode, vanilla.answer, category)
+        _write_json(episode.file("hybrid.json"), {"strategy": strategy, "vanilla_candidate": vanilla.to_json(), "final_answer": vanilla.answer})
+        return {"answer": vanilla.answer, "turns": 0}
+
+    if strategy != "hybrid-mineru":
+        raise ValueError(f"Unknown answer strategy: {strategy}")
+
+    docshell_result = None
+    docshell_error = None
+    try:
+        agent = _make_agent(args, ws, episode)
+        docshell_result = agent.answer(agent_question)
+    except Exception as exc:  # noqa: BLE001
+        docshell_error = str(exc)
+
+    vanilla = MinerUMarkdownAnswerer(config).answer_file(md_path, question, category)
+    docshell_candidate = candidate_from_agent(docshell_result, docshell_error)
+    vanilla_candidate = Candidate(
+        name="vanilla",
+        answer=vanilla.answer,
+        ok=vanilla.ok,
+        error=vanilla.error,
+    )
+    mineru_text = md_path.read_text(encoding="utf-8", errors="replace") if md_path.exists() else ""
+    snippets = extract_mineru_snippets(
+        mineru_text,
+        question,
+        [docshell_candidate.answer, vanilla_candidate.answer],
+        max_chars=max(0, int(getattr(args, "hybrid_snippet_chars", 6000))),
+    )
+    notes = _read_episode_notes(episode)
+    selector = HybridSelector(config, mode=getattr(args, "hybrid_selector", "llm"))
+    selection = selector.select(
+        question=question,
+        category=category,
+        docshell=docshell_candidate,
+        vanilla=vanilla_candidate,
+        mineru_snippets=snippets,
+        docshell_notes=notes,
+    )
+    final_answer = normalize_answer_for_category(selection.answer, category)
+    _write_final_json(episode, final_answer, category)
+    _write_json(
+        episode.file("hybrid.json"),
+        {
+            "strategy": strategy,
+            "docshell_candidate": docshell_candidate.to_json(),
+            "vanilla_candidate": vanilla.to_json(),
+            "selector": selection.to_json(),
+            "mineru_markdown_path": str(md_path),
+            "mineru_snippets": snippets,
+            "docshell_notes": notes,
+            "final_answer": final_answer,
+        },
+    )
+    return {"answer": final_answer, "turns": len(docshell_result.turns) if docshell_result else 0}
+
+
+def _write_final_json(episode: EpisodeWorkspace, answer: str, category: str) -> None:
+    episode.file("final.json").write_text(
+        json.dumps(
+            {
+                "answer": normalize_answer_for_category(answer, category),
+                "evidence_refs": [],
+                "confidence": 0.0,
+                "unanswerable": False,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _llm_config_from_args(args: argparse.Namespace) -> LLMConfig:
+    return LLMConfig(
+        model=args.model,
+        api_base=args.api_base,
+        api_key_env=args.api_key_env,
+        temperature=args.temperature,
+        max_tokens=args.max_tokens,
+        vision_enabled=getattr(args, "vision", False),
+        image_max_dim=getattr(args, "image_max_dim", 1568),
+        max_images_per_obs=getattr(args, "max_images_per_obs", 2),
+        max_images_per_episode=getattr(args, "max_images_per_episode", 40),
+    )
+
+
+def _read_episode_notes(episode: EpisodeWorkspace) -> list[str]:
+    path = episode.file("evidence_notes.jsonl")
+    notes: list[str] = []
+    if not path.exists():
+        return notes
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+            content = str(row.get("content", "")).strip()
+            if content:
+                notes.append(content)
+        except Exception:  # noqa: BLE001
+            continue
+    return notes
+
+
 def _ensure_workspace(mineru_root: Path, doc_id: str, ws_dir: Path) -> DocumentWorkspace:
     manifest = ws_dir / "manifest.json"
     if manifest.exists():
+        _ensure_mineru_sidecar(mineru_root, doc_id, ws_dir)
         return DocumentWorkspace.load(ws_dir)
     pdf_path = mineru_root / doc_id / "auto" / f"{doc_id}_origin.pdf"
     if not pdf_path.exists():
         raise FileNotFoundError(f"Missing PDF: {pdf_path}")
     ws_dir.mkdir(parents=True, exist_ok=True)
-    return DocumentWorkspace.build(pdf_path, ws_dir)
+    ws = DocumentWorkspace.build(pdf_path, ws_dir)
+    _ensure_mineru_sidecar(mineru_root, doc_id, ws_dir)
+    return ws
+
+
+def _ensure_mineru_sidecar(mineru_root: Path, doc_id: str, ws_dir: Path) -> None:
+    md_path = mineru_markdown_path(mineru_root, doc_id)
+    if not md_path.exists():
+        return
+    sidecar_dir = ws_dir / "mineru"
+    sidecar_dir.mkdir(parents=True, exist_ok=True)
+    target = sidecar_dir / "paper.md"
+    if not target.exists() or target.stat().st_mtime < md_path.stat().st_mtime:
+        shutil.copyfile(md_path, target)
+    overview = ws_dir / "overview.md"
+    line = "- `mineru/paper.md` | MinerU markdown sidecar (tables/HTML and long-form text when available)"
+    if overview.exists():
+        text = overview.read_text(encoding="utf-8", errors="replace")
+        if line not in text:
+            overview.write_text(text.rstrip() + "\n" + line + "\n", encoding="utf-8")
+    _ensure_mineru_table_sidecar(mineru_root, doc_id, ws_dir)
+
+
+def _ensure_mineru_table_sidecar(mineru_root: Path, doc_id: str, ws_dir: Path) -> None:
+    content_path = mineru_root / doc_id / "auto" / f"{doc_id}_content_list.json"
+    if not content_path.exists():
+        return
+    try:
+        blocks = json.loads(content_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:  # noqa: BLE001
+        return
+    if not isinstance(blocks, list):
+        return
+
+    table_blocks = [
+        (idx, block)
+        for idx, block in enumerate(blocks)
+        if isinstance(block, dict) and block.get("type") == "table"
+    ]
+    if not table_blocks:
+        return
+
+    tables_dir = ws_dir / "mineru" / "tables"
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    index_rows = ["# MinerU Tables", "", "| table_id | page | caption | path |", "| --- | ---: | --- | --- |"]
+    for table_no, (block_idx, block) in enumerate(table_blocks, start=1):
+        table_id = f"table_{table_no:03d}"
+        page = int(block.get("page_idx", -1)) + 1 if isinstance(block.get("page_idx"), int) else None
+        caption = _join_caption(block.get("table_caption"))
+        footnote = _join_caption(block.get("table_footnote"))
+        body_html = str(block.get("table_body") or "")
+        body_md = _html_table_to_markdown(body_html) if body_html else ""
+        bbox = block.get("bbox")
+        img_path = str(block.get("img_path") or "")
+        table_text = [
+            f"# {table_id}",
+            "",
+            f"- source_block_idx: {block_idx}",
+            f"- page: {page if page is not None else 'unknown'}",
+            f"- bbox: {json.dumps(bbox, ensure_ascii=False)}",
+            f"- image: {img_path}",
+            "",
+            "## Caption",
+            "",
+            caption or "(none)",
+            "",
+            "## Table",
+            "",
+            body_md or body_html or "(empty table body)",
+        ]
+        if footnote:
+            table_text.extend(["", "## Footnote", "", footnote])
+        if body_html and body_md != body_html:
+            table_text.extend(["", "## Raw HTML", "", body_html])
+        rel_path = f"mineru/tables/{table_id}.md"
+        (tables_dir / f"{table_id}.md").write_text("\n".join(table_text) + "\n", encoding="utf-8")
+        index_rows.append(
+            f"| {table_id} | {page if page is not None else ''} | {_md_cell(caption[:220])} | `{rel_path}` |"
+        )
+    (tables_dir / "index.md").write_text("\n".join(index_rows) + "\n", encoding="utf-8")
+
+
+def _join_caption(value: object) -> str:
+    if isinstance(value, list):
+        return " ".join(str(item).strip() for item in value if str(item).strip())
+    return str(value or "").strip()
+
+
+def _md_cell(text: str) -> str:
+    return " ".join(text.split()).replace("|", "\\|")
+
+
+class _TableHTMLParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.rows: list[list[str]] = []
+        self._row: list[str] | None = None
+        self._cell: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag == "tr":
+            self._row = []
+        elif tag in {"td", "th"} and self._row is not None:
+            self._cell = []
+
+    def handle_data(self, data: str) -> None:
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"td", "th"} and self._row is not None and self._cell is not None:
+            cell = " ".join(unescape("".join(self._cell)).split())
+            self._row.append(cell)
+            self._cell = None
+        elif tag == "tr" and self._row is not None:
+            if any(cell.strip() for cell in self._row):
+                self.rows.append(self._row)
+            self._row = None
+
+
+def _html_table_to_markdown(html: str) -> str:
+    parser = _TableHTMLParser()
+    try:
+        parser.feed(html)
+    except Exception:  # noqa: BLE001
+        return html
+    rows = parser.rows
+    if not rows:
+        return html
+    width = max(len(row) for row in rows)
+    padded = [row + [""] * (width - len(row)) for row in rows]
+    header = "| " + " | ".join(_md_cell(cell) for cell in padded[0]) + " |"
+    sep = "| " + " | ".join(["---"] * width) + " |"
+    body = ["| " + " | ".join(_md_cell(cell) for cell in row) + " |" for row in padded[1:]]
+    return "\n".join([header, sep, *body])
 
 
 def _augment_question_for_category(question: str, category: str) -> str:
@@ -292,25 +580,6 @@ def _augment_question_for_category(question: str, category: str) -> str:
             + '\n\n(Output format: end with FINAL(answer, ...) where `answer` is exactly the string "True" or "False" and nothing else.)'
         )
     return question
-
-
-_TRUE_TOKENS = {"true", "yes", "correct", "supported", "1"}
-_FALSE_TOKENS = {"false", "no", "incorrect", "unsupported", "0"}
-
-
-def _normalize_answer_for_category(answer: str, category: str) -> str:
-    if category != "Claim_Verification":
-        return answer
-    lowered = answer.strip().lower()
-    if lowered in {"true", "false"}:
-        return lowered.capitalize()
-    # Pick the first token that matches a True/False synonym.
-    for tok in re.findall(r"[a-zA-Z]+", lowered):
-        if tok in _TRUE_TOKENS:
-            return "True"
-        if tok in _FALSE_TOKENS:
-            return "False"
-    return answer  # eval.py drops invalid Claim_Verification answers from ACC.
 
 
 def _emit_prc_row(f, paper_id: str, part_idx: int, question: str, category: str, gen_answer: str, error: str | None = None) -> None:
