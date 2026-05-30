@@ -23,7 +23,7 @@ SYSTEM_PROMPT = """You are DocShell-R1, an auditable document QA agent. You solv
 
 # Workspace
 - Read-only document tree: overview.md, manifest.json, pages/p{NNNN}/{page.png, text.md, regions.json, regions/<region_id>.<ext>}, thumbs/, crops/.
-- Optional MinerU markdown sidecar: mineru/paper.md when available. It often preserves table HTML and long-form paper text better than PyMuPDF text.
+- Optional MinerU markdown sidecar: mineru/paper.md when available. It often preserves table HTML and long-form paper text better than PyMuPDF text. When available, mineru/tables/*.md contains extracted tables with captions, markdown, raw HTML, and long-form flattened rows.
 - Writable episode tree (your scratchpad): blackboard.json, evidence_notes.jsonl, scratch/*.py, trace.json, final.json.
 - Page IDs are 1-based. Region IDs look like "p<page>_r<idx>" (e.g. "p3_r2"). Evidence refs are strings: "p<page>" or "p<page>:<region_id>".
 - MinerU files are searchable/readable evidence sources, but FINAL / MAKE_NOTE / VERIFY evidence_refs must still use page refs like "p6" or region refs like "p6:p6_r2". Do not cite "mineru/paper.md" as an evidence_ref; mention MinerU line context in the answer text if needed.
@@ -36,7 +36,7 @@ You are a TEXT-ONLY model. You cannot see images. CROP / READ_CROP / EXTRACT_CHA
 # Recommended pattern
 SEARCH_TEXT(query) -> READ_PAGE(top_hit) -> LIST_REGIONS(page) -> READ_REGION(...) or EXTRACT_TABLE(region) -> MAKE_NOTE(snippet, refs) -> optional VERIFY / VERIFY_COMPLETENESS -> FINAL(answer, refs).
 Avoid: looping READ_PAGE on the same page; using CROP/READ_CROP for content; writing scratch/*.py for arithmetic that PYTHON can do.
-For concrete numbers, tables, hyperparameters, cost, ablations, WER/SMOS/VISQOL, or error bars, first check the MinerU sidecar with GREP(..., path="mineru") or READ_FILE("mineru/paper.md", ...). Before saying "not reported", "not found", or "the paper does not contain", you MUST check both MinerU sidecar text and at least one PDF page/region.
+For concrete numbers, tables, hyperparameters, cost, ablations, WER/SMOS/VISQOL, latency/RTF, prompt length, or error bars, first use TABLE_SEARCH(question) or LIST_TABLES(question), then READ_TABLE(table_id) for the best matching table(s). If the question combines two metric families (e.g. diffusion steps + WER/SMOS), read multiple relevant tables and synthesize rather than saying one metric is absent from the first table. Before saying "not reported", "not found", or "the paper does not contain", you MUST check MinerU paper text, table search/read at least one top table when tables exist, and at least one PDF page/region.
 
 # Tool catalog
 Each entry: signature -> output shape ; description ; tips & constraints.
@@ -53,6 +53,15 @@ READ_FILE(path, start_line=None, end_line=None) -> {path, start_line, end_line, 
 GREP(pattern, path=".", file_glob=None, max_results=50, case_sensitive=False) -> {pattern, results:[{path, line, text}]}
   Regex search across workspace text files (skips images/PDFs). Cheaper than reading many pages when you have a distinctive term (number, method name).
   For table/numeric questions, try path="mineru" when mineru/paper.md exists. If a hit is in "mineru/tables/index.md", read the referenced "mineru/tables/table_{NNN}.md" file.
+
+LIST_TABLES(query=None, top_k=20) -> {query, tables:[{table_id, page, caption, path, preview}]}
+  List extracted MinerU tables. With query, returns table candidates whose caption/body matches the question. Use this before broad page reading for table/numeric questions.
+
+TABLE_SEARCH(query, top_k=5) -> {query, results:[{table_id, page, caption, path, score, snippet, preview}]}
+  Search table captions, markdown, raw HTML-derived flattened rows, and body text. Query expansion covers WER/SMOS/CMOS, VISQOL, diffusion steps, hyperparameters, latency, cost, memory, and error bars. Prefer this over GREP for table questions.
+
+READ_TABLE(table_id, max_chars=12000) -> {table_id, page, path, caption, text, flattened_rows, truncated}
+  Read one MinerU table file. Use flattened_rows to map row/column headers into explicit key=value facts. If a question asks for exact cells, answer from flattened_rows when possible.
 
 ## Filesystem (episode workspace, writable)
 
@@ -120,6 +129,7 @@ ABSTAIN(reason, checked_refs=None) -> TERMINAL {reason, checked_refs, unanswerab
 
 FINAL(answer, evidence_refs=None, confidence=0.0, unanswerable=False) -> TERMINAL
   MUST be your last action. Always cite evidence_refs. If unsure, give a best-effort answer rather than "" — empty answers score 0 on every criterion. For unanswerable questions, use FINAL(answer="<short reason>", evidence_refs=[...], unanswerable=True).
+  Never pass through raw page boilerplate as the answer (for example text starting with "Published as a conference paper..."). If evidence is messy, synthesize the relevant numbers/settings in your own words.
 
 # Response protocol
 Each turn: write a short reasoning sentence or two, then exactly ONE action inside a fenced block tagged `action`:
@@ -246,6 +256,23 @@ class LLMDocShellAgent:
             # Cycle detection: skip if the model is repeating itself.
             # Bypass for terminal actions (FINAL/ABSTAIN) so the model can always exit.
             is_terminal = parsed_action is not None and parsed_action.name in {"FINAL", "ABSTAIN"}
+            if parsed_action is not None and parsed_action.name == "FINAL":
+                guard = self._final_guard_message(question, parsed_action, turns)
+                if guard and step < self.max_steps - 1:
+                    messages.append({"role": "user", "content": guard})
+                    turns.append(
+                        AgentTurn(
+                            thought=thought or "(FINAL suppressed by quality guard)",
+                            action=action_str,
+                            observation=ToolObservation(
+                                action=action_str,
+                                ok=False,
+                                payload={"final_guard": True},
+                                error=guard,
+                            ),
+                        )
+                    )
+                    continue
             if not is_terminal:
                 canonical = parsed_action.to_call() if parsed_action is not None else action_str.strip()
                 cycle_len = self._detect_cycle(turns, canonical)
@@ -531,6 +558,91 @@ class LLMDocShellAgent:
             f"  (b) issue a DIFFERENT action that is NOT one of your recent actions (try READ_PAGE on a page you haven't read, LIST_REGIONS, or EXTRACT_TABLE).\n"
             f"Do NOT repeat any action you have already used in the last 5 turns."
         )
+
+    def _final_guard_message(self, question: str, action: Action, turns: list[AgentTurn]) -> str | None:
+        if self._guard_already_used(turns):
+            return None
+        answer = self._final_answer_from_action(action)
+        if self._looks_like_raw_page_dump(answer):
+            return (
+                "FINAL QUALITY GUARD: the proposed answer looks like raw extracted page text or boilerplate, "
+                "not a synthesized answer. Do not quote the page header/caption dump. Make a concise answer "
+                "from the relevant evidence, or if the exact value is absent, say that after a targeted search."
+            )
+        if self._is_tableish_question(question) and self._looks_like_negative_answer(answer) and not self._has_table_check(turns):
+            return (
+                "FINAL EVIDENCE GUARD: this is a table/numeric/experimental-detail question and your answer says "
+                "the information is not reported. Before a negative FINAL, you must call TABLE_SEARCH(question) "
+                "or LIST_TABLES(question), READ_TABLE on the best candidate if any table exists, and check a PDF "
+                "page/region. If the exact gold-like terms still do not appear, explain the evidence gap briefly."
+            )
+        return None
+
+    @staticmethod
+    def _final_answer_from_action(action: Action) -> str:
+        if "answer" in action.kwargs:
+            return str(action.kwargs["answer"])
+        return str(action.args[0]) if action.args else ""
+
+    @staticmethod
+    def _guard_already_used(turns: list[AgentTurn]) -> bool:
+        for turn in turns:
+            payload = turn.observation.payload if isinstance(turn.observation.payload, dict) else {}
+            if payload.get("final_guard"):
+                return True
+        return False
+
+    @staticmethod
+    def _looks_like_raw_page_dump(answer: str) -> bool:
+        text = " ".join(answer.strip().split())
+        if not text:
+            return False
+        raw_prefixes = (
+            "Published as a conference paper",
+            "Published as a workshop paper",
+            "Under review as a conference paper",
+            "Preprint.",
+        )
+        if text.startswith(raw_prefixes):
+            return True
+        if len(text) > 500 and re.search(r"\bFigure\s+\d+:", text[:180]) and not re.search(r"\b(answer|therefore|specifically)\b", text[:300], re.I):
+            return True
+        return False
+
+    @staticmethod
+    def _looks_like_negative_answer(answer: str) -> bool:
+        return bool(
+            re.search(
+                r"\b(does not report|not reported|not contain|does not contain|no mention|not found|insufficient evidence|cannot find)\b",
+                answer,
+                flags=re.IGNORECASE,
+            )
+        )
+
+    @staticmethod
+    def _is_tableish_question(question: str) -> bool:
+        return bool(
+            re.search(
+                r"\b(table|figure|metric|score|result|hyperparameter|learning rate|batch|epoch|cost|memory|GPU|"
+                r"WER|SMOS|CMOS|VISQOL|ablation|latency|RTF|error bar|p-value|seconds?|prompt length|"
+                r"environment|parallel|percent|%|\d+(?:\.\d+)?)\b",
+                question,
+                flags=re.IGNORECASE,
+            )
+        )
+
+    @staticmethod
+    def _has_table_check(turns: list[AgentTurn]) -> bool:
+        for turn in turns:
+            if not turn.observation.ok:
+                continue
+            action = turn.action
+            head = action.split("(", 1)[0]
+            if head in {"TABLE_SEARCH", "LIST_TABLES", "READ_TABLE", "EXTRACT_TABLE"}:
+                return True
+            if "mineru/tables" in action:
+                return True
+        return False
 
     def _collect_evidence_refs(self, turns: list[AgentTurn]) -> list[EvidenceRef]:
         refs: list[EvidenceRef] = []

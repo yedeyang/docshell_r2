@@ -4,6 +4,7 @@ import argparse
 from html import unescape
 from html.parser import HTMLParser
 import json
+import re
 import shutil
 import sys
 import threading
@@ -488,6 +489,7 @@ def _ensure_mineru_table_sidecar(mineru_root: Path, doc_id: str, ws_dir: Path) -
         footnote = _join_caption(block.get("table_footnote"))
         body_html = str(block.get("table_body") or "")
         body_md = _html_table_to_markdown(body_html) if body_html else ""
+        flattened_rows = _html_table_to_flattened_rows(body_html) if body_html else ""
         bbox = block.get("bbox")
         img_path = str(block.get("img_path") or "")
         table_text = [
@@ -506,6 +508,8 @@ def _ensure_mineru_table_sidecar(mineru_root: Path, doc_id: str, ws_dir: Path) -
             "",
             body_md or body_html or "(empty table body)",
         ]
+        if flattened_rows:
+            table_text.extend(["", "## Flattened Rows", "", flattened_rows])
         if footnote:
             table_text.extend(["", "## Footnote", "", footnote])
         if body_html and body_md != body_html:
@@ -534,11 +538,20 @@ class _TableHTMLParser(HTMLParser):
         self.rows: list[list[str]] = []
         self._row: list[str] | None = None
         self._cell: list[str] | None = None
+        self._col = 0
+        self._cell_colspan = 1
+        self._cell_rowspan = 1
+        self._pending: dict[int, tuple[str, int]] = {}
 
     def handle_starttag(self, tag: str, attrs) -> None:
         if tag == "tr":
             self._row = []
+            self._col = 0
         elif tag in {"td", "th"} and self._row is not None:
+            self._consume_pending()
+            attr_map = {str(k).lower(): str(v) for k, v in attrs}
+            self._cell_colspan = max(1, _safe_int(attr_map.get("colspan"), 1))
+            self._cell_rowspan = max(1, _safe_int(attr_map.get("rowspan"), 1))
             self._cell = []
 
     def handle_data(self, data: str) -> None:
@@ -548,12 +561,37 @@ class _TableHTMLParser(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag in {"td", "th"} and self._row is not None and self._cell is not None:
             cell = " ".join(unescape("".join(self._cell)).split())
-            self._row.append(cell)
+            for offset in range(self._cell_colspan):
+                self._row.append(cell)
+                if self._cell_rowspan > 1:
+                    self._pending[self._col + offset] = (cell, self._cell_rowspan - 1)
+            self._col += self._cell_colspan
             self._cell = None
+            self._cell_colspan = 1
+            self._cell_rowspan = 1
         elif tag == "tr" and self._row is not None:
+            while True:
+                pending_cols = [col for col in self._pending if col >= self._col]
+                if not pending_cols:
+                    break
+                next_col = min(pending_cols)
+                if next_col > self._col:
+                    self._row.extend([""] * (next_col - self._col))
+                    self._col = next_col
+                self._consume_pending()
             if any(cell.strip() for cell in self._row):
                 self.rows.append(self._row)
             self._row = None
+
+    def _consume_pending(self) -> None:
+        if self._row is None:
+            return
+        while self._col in self._pending:
+            text, remaining = self._pending.pop(self._col)
+            self._row.append(text)
+            if remaining > 1:
+                self._pending[self._col] = (text, remaining - 1)
+            self._col += 1
 
 
 def _html_table_to_markdown(html: str) -> str:
@@ -571,6 +609,72 @@ def _html_table_to_markdown(html: str) -> str:
     sep = "| " + " | ".join(["---"] * width) + " |"
     body = ["| " + " | ".join(_md_cell(cell) for cell in row) + " |" for row in padded[1:]]
     return "\n".join([header, sep, *body])
+
+
+def _html_table_to_flattened_rows(html: str) -> str:
+    parser = _TableHTMLParser()
+    try:
+        parser.feed(html)
+    except Exception:  # noqa: BLE001
+        return ""
+    rows = parser.rows
+    if len(rows) < 2:
+        return ""
+    width = max(len(row) for row in rows)
+    padded = [row + [""] * (width - len(row)) for row in rows]
+    first_data_idx = _first_data_row_index(padded)
+    if first_data_idx <= 0:
+        first_data_idx = 1
+    header_rows = padded[:first_data_idx]
+    data_rows = padded[first_data_idx:]
+    out: list[str] = []
+    row_header = _combine_label([row[0] for row in header_rows]) or "row"
+    for row in data_rows:
+        if not any(cell.strip() for cell in row):
+            continue
+        row_label = row[0].strip()
+        parts = [f"{row_header}={row_label}" if row_label else row_header]
+        for col, cell in enumerate(row[1:], start=1):
+            cell = cell.strip()
+            if not cell:
+                continue
+            label = _combine_label([header[col] for header in header_rows])
+            label = label or f"column_{col + 1}"
+            parts.append(f"{label}={cell}")
+        out.append("- " + " | ".join(parts))
+    return "\n".join(out)
+
+
+def _first_data_row_index(rows: list[list[str]]) -> int:
+    for idx, row in enumerate(rows):
+        numeric_cells = sum(1 for cell in row[1:] if _looks_numericish(cell))
+        if numeric_cells >= 2:
+            return idx
+    return 1
+
+
+def _looks_numericish(text: str) -> bool:
+    return bool(re.search(r"[-+]?\d+(?:\.\d+)?(?:\s*(?:%|GB|s|h|kbps|x))?", text))
+
+
+def _combine_label(values: list[str]) -> str:
+    labels: list[str] = []
+    for value in values:
+        value = " ".join(str(value).split())
+        if not value:
+            continue
+        if value.lower() in {"dataset", "setting", "model", "task", "method", "row"} and labels:
+            continue
+        if value not in labels:
+            labels.append(value)
+    return " ".join(labels)
+
+
+def _safe_int(value: object, default: int) -> int:
+    try:
+        return int(str(value))
+    except Exception:  # noqa: BLE001
+        return default
 
 
 def _augment_question_for_category(question: str, category: str) -> str:

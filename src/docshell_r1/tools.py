@@ -225,6 +225,76 @@ class ToolExecutor:
             pass
         return out
 
+    def _tool_list_tables(self, query: str | None = None, top_k: int = 20) -> dict[str, Any]:
+        tables = self._load_mineru_table_index()
+        if query:
+            tables = sorted(
+                tables,
+                key=lambda item: keyword_score(query, " ".join([item.get("caption", ""), item.get("preview", "")])),
+                reverse=True,
+            )
+            tables = [
+                item
+                for item in tables
+                if keyword_score(query, " ".join([item.get("caption", ""), item.get("preview", "")])) > 0
+            ]
+        return {"query": query, "tables": tables[: int(top_k)]}
+
+    def _tool_table_search(self, query: str, top_k: int = 5) -> dict[str, Any]:
+        scored: list[dict[str, Any]] = []
+        for item in self._load_mineru_table_index(include_body=True):
+            haystack = "\n".join(
+                [
+                    str(item.get("table_id", "")),
+                    str(item.get("caption", "")),
+                    str(item.get("flattened_rows", "")),
+                    str(item.get("body", "")),
+                ]
+            )
+            score = keyword_score(_expand_table_query(query), haystack)
+            if score <= 0:
+                continue
+            scored.append(
+                {
+                    "table_id": item["table_id"],
+                    "page": item.get("page"),
+                    "caption": item.get("caption", ""),
+                    "path": item["path"],
+                    "score": score,
+                    "snippet": best_snippet(haystack, query),
+                    "preview": item.get("preview", ""),
+                }
+            )
+        scored.sort(key=lambda item: item["score"], reverse=True)
+        return {"query": query, "results": scored[: int(top_k)]}
+
+    def _tool_read_table(self, table_id: str, max_chars: int = 12000) -> dict[str, Any]:
+        table_id = str(table_id).strip()
+        if not table_id.endswith(".md"):
+            table_id = table_id if table_id.startswith("table_") else f"table_{int(table_id):03d}"
+            path = self.workspace.root / "mineru" / "tables" / f"{table_id}.md"
+        else:
+            path = self.workspace.safe_path(table_id)
+            table_id = path.stem
+        if not path.is_file():
+            raise ValueError(f"Unknown MinerU table: {table_id}")
+        text = path.read_text(encoding="utf-8", errors="replace")
+        truncated = len(text) > max_chars
+        if truncated:
+            text = text[:max_chars]
+        page = _extract_table_page(text)
+        caption = _extract_section(text, "Caption", stop_headings={"Table", "Flattened Rows", "Footnote", "Raw HTML"}).strip()
+        flattened = _extract_section(text, "Flattened Rows", stop_headings={"Footnote", "Raw HTML"}).strip()
+        return {
+            "table_id": table_id,
+            "page": page,
+            "path": str(path.relative_to(self.workspace.root)),
+            "caption": caption,
+            "text": text,
+            "flattened_rows": flattened,
+            "truncated": truncated,
+        }
+
     def _tool_crop(self, page_id: int, bbox_or_region_id: Any) -> dict[str, Any]:
         page_id = int(page_id)
         bbox = self._resolve_bbox(page_id, bbox_or_region_id)
@@ -318,6 +388,35 @@ class ToolExecutor:
             if page_marker in text:
                 out.append(text)
         return out
+
+    def _load_mineru_table_index(self, include_body: bool = False) -> list[dict[str, Any]]:
+        tables_dir = self.workspace.root / "mineru" / "tables"
+        if not tables_dir.is_dir():
+            return []
+        items: list[dict[str, Any]] = []
+        for path in sorted(tables_dir.glob("table_*.md")):
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            table_id = path.stem
+            page = _extract_table_page(text)
+            caption = _extract_section(text, "Caption", stop_headings={"Table", "Flattened Rows", "Footnote", "Raw HTML"}).strip()
+            flattened = _extract_section(text, "Flattened Rows", stop_headings={"Footnote", "Raw HTML"}).strip()
+            table_body = _extract_section(text, "Table", stop_headings={"Flattened Rows", "Footnote", "Raw HTML"}).strip()
+            preview_source = flattened or table_body or caption
+            item = {
+                "table_id": table_id,
+                "page": page,
+                "caption": caption,
+                "path": str(path.relative_to(self.workspace.root)),
+                "preview": preview_source[:900],
+            }
+            if include_body:
+                item["flattened_rows"] = flattened
+                item["body"] = table_body
+            items.append(item)
+        return items
 
     def _tool_extract_chart(self, page_id_or_region_id: Any, target: str | None = None) -> dict[str, Any]:
         # Vision-aware: attach the chart/figure region image so a multimodal
@@ -551,6 +650,47 @@ def tableish_text_to_markdown(text: str) -> str:
     sep = "| " + " | ".join(["---"] * width) + " |"
     body = ["| " + " | ".join(row) + " |" for row in padded[1:]]
     return "\n".join([header, sep, *body])
+
+
+def _extract_table_page(text: str) -> int | None:
+    match = re.search(r"^- page:\s*(\d+)", text, flags=re.MULTILINE)
+    return int(match.group(1)) if match else None
+
+
+def _extract_section(text: str, heading: str, stop_headings: set[str] | None = None) -> str:
+    stop_headings = stop_headings or set()
+    start = re.search(rf"^##\s+{re.escape(heading)}\s*$", text, flags=re.MULTILINE)
+    if not start:
+        return ""
+    body_start = start.end()
+    stop_re = re.compile(r"^##\s+(.+?)\s*$", flags=re.MULTILINE)
+    body_end = len(text)
+    for match in stop_re.finditer(text, body_start):
+        if not stop_headings or match.group(1).strip() in stop_headings:
+            body_end = match.start()
+            break
+    return text[body_start:body_end].strip()
+
+
+def _expand_table_query(query: str) -> str:
+    expansions = {
+        r"\bwer\b": "word error rate ASR robustness",
+        r"\bsmos\b": "speaker similarity similarity mean opinion score subjective metrics",
+        r"\bcmos\b": "comparative mean opinion score naturalness subjective metrics",
+        r"\bvisqol\b": "audio codec codec reconstruction quality bitrate kbps",
+        r"\bdiffusion steps?\b": "latency RTF generation latency inference efficiency",
+        r"\bprompt length\b|\bseconds?\b": "3s 5s 10s 1s prompt speech zero-shot",
+        r"\bhyperparameters?\b": "learning rate LR warmup batch size epoch optimizer FastChat",
+        r"\blatency\b|\boverhead\b": "RTF tokens/s throughput warp CUDA memory access load sparse outlier",
+        r"\bablation\b": "w/o without remove disable component study",
+        r"\bcost\b|\bmemory\b": "GPU GB hours dollars annotation A100 A6000 RTX",
+        r"\berror bar\b|\bp-value\b": "confidence interval statistically significant t-test Mann-Whitney",
+    }
+    extra = []
+    for pattern, words in expansions.items():
+        if re.search(pattern, query, flags=re.IGNORECASE):
+            extra.append(words)
+    return " ".join([query, *extra])
 
 
 def _bbox_slug(bbox: tuple[float, float, float, float]) -> str:

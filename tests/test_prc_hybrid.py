@@ -125,12 +125,21 @@ def test_workspace_mineru_sidecar_and_grep(tmp_path):
     table_text = (ws.root / "mineru" / "tables" / "table_001.md").read_text(encoding="utf-8")
     assert "Table 1: Special results" in table_text
     assert "| Metric | Value |" in table_text
+    assert "## Flattened Rows" in table_text
+    assert "Metric=special_keyword" in table_text
+    assert "Value=42" in table_text
     assert "mineru/paper.md" in (ws.root / "overview.md").read_text(encoding="utf-8")
 
     ep = EpisodeWorkspace.create(tmp_path / "episode")
     grep = ToolExecutor(ws, ep).execute_call("GREP('special_keyword', path='mineru')")
     assert grep.ok
     assert grep.payload["results"]
+    table_search = ToolExecutor(ws, ep).execute_call("TABLE_SEARCH('special_keyword value')")
+    assert table_search.ok
+    assert table_search.payload["results"][0]["table_id"] == "table_001"
+    read_table = ToolExecutor(ws, ep).execute_call("READ_TABLE('table_001')")
+    assert read_table.ok
+    assert "Metric=special_keyword" in read_table.payload["flattened_rows"]
     extracted = ToolExecutor(ws, ep).execute_call("EXTRACT_TABLE(1)")
     assert extracted.ok
     assert "special_keyword" in extracted.payload["markdown"]

@@ -24,3 +24,6 @@ docshell-r1 = "docshell_r1.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
