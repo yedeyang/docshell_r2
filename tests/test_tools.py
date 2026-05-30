@@ -86,3 +86,28 @@ def test_llm_agent_final_guard_blocks_raw_page_dump_and_negative_without_table_c
         )()
     ]
     assert agent._final_guard_message("What WER and SMOS results are in the table?", negative, turns) is None
+
+    assert agent._is_tableish_question(
+        "What additional experiments were conducted to evaluate adversarial robustness?"
+    )
+    assert agent._looks_like_negative_answer("No, the method was not tested on 30B models.")
+
+
+def test_llm_agent_forced_final_sanitizes_raw_page_dump(tmp_path, monkeypatch):
+    monkeypatch.setenv("NOOP_KEY", "x")
+    manifest = WorkspaceManifest(
+        pdf_path=str(tmp_path / "dummy.pdf"),
+        workspace_dir=str(tmp_path / "ws"),
+        page_count=1,
+        pages=[PageRecord(page_id=1, width=100, height=100, text="Evidence text", image_path="", thumbnail_path="")],
+    )
+    ws_root = tmp_path / "ws"
+    ws_root.mkdir()
+    (ws_root / "overview.md").write_text("overview", encoding="utf-8")
+    ws = DocumentWorkspace(manifest)
+    agent = LLMDocShellAgent(ws, EpisodeWorkspace.create(tmp_path / "ep2"), LLMConfig(api_key_env="NOOP_KEY"))
+
+    raw = "Published as a conference paper at ICLR 2024 Figure 4: raw page dump"
+    cleaned = agent._sanitize_forced_answer("What is the error bar?", raw, [])
+    assert not cleaned.startswith("Published as a conference paper")
+    assert "step budget was exhausted" in cleaned

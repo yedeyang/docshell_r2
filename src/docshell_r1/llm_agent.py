@@ -307,7 +307,11 @@ class LLMDocShellAgent:
             # Budget exhausted without a terminal action. Synthesize a best-effort FINAL from
             # accumulated evidence so the answer is non-empty (judge gives 0 to empty strings).
             evidence_refs = self._collect_evidence_refs(turns)
-            best_answer = self._synthesize_best_effort(turns)
+            best_answer = self._sanitize_forced_answer(
+                question=question,
+                answer=self._synthesize_best_effort(turns, include_broad=True),
+                turns=turns,
+            )
             forced_call = (
                 f"FINAL({best_answer!r}, {[ref.key() for ref in evidence_refs]!r}, 0.2, False)"
             )
@@ -613,7 +617,9 @@ class LLMDocShellAgent:
     def _looks_like_negative_answer(answer: str) -> bool:
         return bool(
             re.search(
-                r"\b(does not report|not reported|not contain|does not contain|no mention|not found|insufficient evidence|cannot find)\b",
+                r"\b(does not report|not reported|not contain|does not contain|no mention|not found|"
+                r"insufficient evidence|cannot find|not tested|not evaluated|not included|"
+                r"does not discuss|not discuss|no experiments?|not performed|absent|lacks?)\b",
                 answer,
                 flags=re.IGNORECASE,
             )
@@ -623,7 +629,9 @@ class LLMDocShellAgent:
     def _is_tableish_question(question: str) -> bool:
         return bool(
             re.search(
-                r"\b(table|figure|metric|score|result|hyperparameter|learning rate|batch|epoch|cost|memory|GPU|"
+                r"\b(table|figure|metric|score|result|results|experiment|experiments|experimental|"
+                r"evaluation|evaluate|evaluated|benchmark|robustness|tested|compare|comparison|"
+                r"hyperparameter|learning rate|batch|epoch|cost|memory|GPU|"
                 r"WER|SMOS|CMOS|VISQOL|ablation|latency|RTF|error bar|p-value|seconds?|prompt length|"
                 r"environment|parallel|percent|%|\d+(?:\.\d+)?)\b",
                 question,
@@ -644,6 +652,23 @@ class LLMDocShellAgent:
                 return True
         return False
 
+    def _sanitize_forced_answer(self, question: str, answer: str, turns: list[AgentTurn]) -> str:
+        if not self._looks_like_raw_page_dump(answer):
+            return answer
+        narrow = self._synthesize_best_effort(turns, include_broad=False)
+        if narrow and not narrow.startswith("(no evidence collected") and not self._looks_like_raw_page_dump(narrow):
+            return narrow
+        if self._is_tableish_question(question):
+            return (
+                "I found potentially relevant evidence, but the step budget was exhausted before I could "
+                "extract the exact requested experimental value. The available evidence does not support "
+                "a reliable precise answer."
+            )
+        return (
+            "I found potentially relevant evidence, but the step budget was exhausted before I could "
+            "synthesize a reliable answer."
+        )
+
     def _collect_evidence_refs(self, turns: list[AgentTurn]) -> list[EvidenceRef]:
         refs: list[EvidenceRef] = []
         seen: set[str] = set()
@@ -661,7 +686,7 @@ class LLMDocShellAgent:
                     refs.append(ref)
         return refs
 
-    def _synthesize_best_effort(self, turns: list[AgentTurn], max_chars: int = 1200) -> str:
+    def _synthesize_best_effort(self, turns: list[AgentTurn], max_chars: int = 1200, include_broad: bool = True) -> str:
         """Build a non-empty answer from accumulated evidence when the agent ran out of steps.
 
         Priority (best -> worst):
@@ -711,7 +736,8 @@ class LLMDocShellAgent:
 
         chunks: list[str] = []
         # Preserve recency order within each tier; tier order is priority.
-        for src in (notes, tables, regions, pages, searches):
+        sources = (notes, tables, regions, pages, searches) if include_broad else (notes, tables, regions)
+        for src in sources:
             for piece in src:
                 if not chunks or piece not in "\n\n".join(chunks):
                     chunks.append(piece)
