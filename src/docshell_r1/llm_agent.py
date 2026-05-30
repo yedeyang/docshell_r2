@@ -677,15 +677,17 @@ class LLMDocShellAgent:
 
         Priority (best -> worst):
           1. MAKE_NOTE contents (model's own structured summaries).
-          2. EXTRACT_TABLE markdown (model dug into a table region).
+          2. Table evidence from READ_TABLE / EXTRACT_TABLE.
           3. READ_REGION text (model read a specific region).
-          4. READ_PAGE snippet (lighter; broader, less focused).
-          5. SEARCH_TEXT top snippet (worst case; just a hit).
+          4. Focused READ_FILE snippets, especially MinerU table/paper excerpts.
+          5. READ_PAGE snippet (lighter; broader, less focused).
+          6. SEARCH_TEXT top snippet (worst case; just a hit).
         Walk turns in reverse so the most recent evidence dominates.
         """
         notes: list[str] = []
         tables: list[str] = []
         regions: list[str] = []
+        files: list[str] = []
         pages: list[str] = []
         searches: list[str] = []
 
@@ -699,6 +701,11 @@ class LLMDocShellAgent:
                 c = str(payload.get("content", "")).strip()
                 if c:
                     notes.append(c)
+            elif head == "READ_TABLE":
+                table_text = str(payload.get("flattened_rows", "") or payload.get("text", "")).strip()
+                caption = str(payload.get("caption", "")).strip()
+                if table_text:
+                    tables.append(f"{caption}\n{table_text}".strip())
             elif head == "EXTRACT_TABLE":
                 md = str(payload.get("markdown", "") or payload.get("raw_text", "")).strip()
                 if md:
@@ -707,6 +714,12 @@ class LLMDocShellAgent:
                 t = str(payload.get("text", "")).strip()
                 if t:
                     regions.append(t)
+            elif head == "READ_FILE":
+                path = str(payload.get("path", "")).strip()
+                t = str(payload.get("text", "")).strip()
+                if t and (path.startswith("mineru/") or "/regions/" in path):
+                    label = f"[{path}] " if path else ""
+                    files.append(label + t)
             elif head == "READ_PAGE":
                 snip = str(payload.get("snippet", "") or payload.get("text", "")).strip()
                 if snip:
@@ -722,7 +735,7 @@ class LLMDocShellAgent:
 
         chunks: list[str] = []
         # Preserve recency order within each tier; tier order is priority.
-        sources = (notes, tables, regions, pages, searches) if include_broad else (notes, tables, regions)
+        sources = (notes, tables, regions, files, pages, searches) if include_broad else (notes, tables, regions, files)
         for src in sources:
             for piece in src:
                 if not chunks or piece not in "\n\n".join(chunks):
