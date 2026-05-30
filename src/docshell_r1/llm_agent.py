@@ -259,6 +259,7 @@ class LLMDocShellAgent:
             if parsed_action is not None and parsed_action.name == "FINAL":
                 guard = self._final_guard_message(question, parsed_action, turns)
                 if guard and step < self.max_steps - 1:
+                    guard_type = self._guard_type_for_message(guard)
                     messages.append({"role": "user", "content": guard})
                     turns.append(
                         AgentTurn(
@@ -267,7 +268,7 @@ class LLMDocShellAgent:
                             observation=ToolObservation(
                                 action=action_str,
                                 ok=False,
-                                payload={"final_guard": True},
+                                payload={"final_guard": True, "final_guard_type": guard_type},
                                 error=guard,
                             ),
                         )
@@ -564,21 +565,22 @@ class LLMDocShellAgent:
         )
 
     def _final_guard_message(self, question: str, action: Action, turns: list[AgentTurn]) -> str | None:
-        if self._guard_already_used(turns):
-            return None
         answer = self._final_answer_from_action(action)
-        if self._looks_like_raw_page_dump(answer):
+        if self._looks_like_raw_page_dump(answer) and not self._guard_already_used(turns, "raw_quality"):
             return (
                 "FINAL QUALITY GUARD: the proposed answer looks like raw extracted page text or boilerplate, "
                 "not a synthesized answer. Do not quote the page header/caption dump. Make a concise answer "
                 "from the relevant evidence, or if the exact value is absent, say that after a targeted search."
             )
-        if self._is_tableish_question(question) and self._looks_like_negative_answer(answer) and not self._has_table_check(turns):
+        if self._looks_like_negative_answer(answer) and not self._guard_already_used(turns, "negative_answer_audit"):
             return (
-                "FINAL EVIDENCE GUARD: this is a table/numeric/experimental-detail question and your answer says "
-                "the information is not reported. Before a negative FINAL, you must call TABLE_SEARCH(question) "
-                "or LIST_TABLES(question), READ_TABLE on the best candidate if any table exists, and check a PDF "
-                "page/region. If the exact gold-like terms still do not appear, explain the evidence gap briefly."
+                "NEGATIVE ANSWER AUDIT: you are about to answer that the requested information is absent or not "
+                "reported. Decide whether this question may require checking tables, figures/charts, appendices, "
+                "or the MinerU sidecar before making that claim. If yes, issue the most targeted next action "
+                "(for example TABLE_SEARCH/READ_TABLE for table-like evidence, EXTRACT_CHART or LIST_REGIONS for "
+                "figure-like evidence, or GREP/READ_FILE for appendix/MinerU text). If no, repeat FINAL with a "
+                "brief explanation of which evidence sources you already checked and why a table/figure check is "
+                "not needed. Do not claim absence just because the first page search missed a term."
             )
         return None
 
@@ -589,10 +591,27 @@ class LLMDocShellAgent:
         return str(action.args[0]) if action.args else ""
 
     @staticmethod
-    def _guard_already_used(turns: list[AgentTurn]) -> bool:
+    def _guard_type_for_message(message: str) -> str:
+        if message.startswith("NEGATIVE ANSWER AUDIT"):
+            return "negative_answer_audit"
+        if message.startswith("FINAL QUALITY GUARD"):
+            return "raw_quality"
+        return "generic"
+
+    @staticmethod
+    def _guard_already_used(turns: list[AgentTurn], guard_type: str | None = None) -> bool:
         for turn in turns:
             payload = turn.observation.payload if isinstance(turn.observation.payload, dict) else {}
-            if payload.get("final_guard"):
+            if not payload.get("final_guard"):
+                continue
+            if guard_type is None:
+                return True
+            if payload.get("final_guard_type") == guard_type:
+                return True
+            error = turn.observation.error or ""
+            if guard_type == "negative_answer_audit" and error.startswith("NEGATIVE ANSWER AUDIT"):
+                return True
+            if guard_type == "raw_quality" and error.startswith("FINAL QUALITY GUARD"):
                 return True
         return False
 
@@ -625,45 +644,12 @@ class LLMDocShellAgent:
             )
         )
 
-    @staticmethod
-    def _is_tableish_question(question: str) -> bool:
-        return bool(
-            re.search(
-                r"\b(table|figure|metric|score|result|results|experiment|experiments|experimental|"
-                r"evaluation|evaluate|evaluated|benchmark|robustness|tested|compare|comparison|"
-                r"hyperparameter|learning rate|batch|epoch|cost|memory|GPU|"
-                r"WER|SMOS|CMOS|VISQOL|ablation|latency|RTF|error bar|p-value|seconds?|prompt length|"
-                r"environment|parallel|percent|%|\d+(?:\.\d+)?)\b",
-                question,
-                flags=re.IGNORECASE,
-            )
-        )
-
-    @staticmethod
-    def _has_table_check(turns: list[AgentTurn]) -> bool:
-        for turn in turns:
-            if not turn.observation.ok:
-                continue
-            action = turn.action
-            head = action.split("(", 1)[0]
-            if head in {"TABLE_SEARCH", "LIST_TABLES", "READ_TABLE", "EXTRACT_TABLE"}:
-                return True
-            if "mineru/tables" in action:
-                return True
-        return False
-
     def _sanitize_forced_answer(self, question: str, answer: str, turns: list[AgentTurn]) -> str:
         if not self._looks_like_raw_page_dump(answer):
             return answer
         narrow = self._synthesize_best_effort(turns, include_broad=False)
         if narrow and not narrow.startswith("(no evidence collected") and not self._looks_like_raw_page_dump(narrow):
             return narrow
-        if self._is_tableish_question(question):
-            return (
-                "I found potentially relevant evidence, but the step budget was exhausted before I could "
-                "extract the exact requested experimental value. The available evidence does not support "
-                "a reliable precise answer."
-            )
         return (
             "I found potentially relevant evidence, but the step budget was exhausted before I could "
             "synthesize a reliable answer."

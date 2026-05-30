@@ -51,7 +51,7 @@ def test_abstain_returns_reason_as_answer(tmp_path):
     assert obs.payload["invalid_evidence_refs"] == ["mineru/paper.md"]
 
 
-def test_llm_agent_final_guard_blocks_raw_page_dump_and_negative_without_table_check(tmp_path, monkeypatch):
+def test_llm_agent_final_guard_blocks_raw_page_dump_and_audits_negative_answers(tmp_path, monkeypatch):
     monkeypatch.setenv("NOOP_KEY", "x")
     manifest = WorkspaceManifest(
         pdf_path=str(tmp_path / "dummy.pdf"),
@@ -73,23 +73,51 @@ def test_llm_agent_final_guard_blocks_raw_page_dump_and_negative_without_table_c
         ("The paper does not report the WER and SMOS results.", ["p1"], 0.4, False),
         {},
     )
-    assert "TABLE_SEARCH" in (agent._final_guard_message("What WER and SMOS results are in the table?", negative, []) or "")
+    guard = agent._final_guard_message("What WER and SMOS results are in the table?", negative, []) or ""
+    assert "NEGATIVE ANSWER AUDIT" in guard
+    assert "Decide whether" in guard
 
-    turns = [
+    already_checked_text = [
         type(
             "Turn",
             (),
             {
-                "action": "TABLE_SEARCH('WER SMOS')",
+                "action": "GREP('adversarial robustness', path='mineru')",
                 "observation": type("Obs", (), {"ok": True, "payload": {}})(),
             },
         )()
     ]
-    assert agent._final_guard_message("What WER and SMOS results are in the table?", negative, turns) is None
+    guard = agent._final_guard_message(
+        "What additional experiments were conducted to evaluate adversarial robustness?",
+        negative,
+        already_checked_text,
+    ) or ""
+    assert "NEGATIVE ANSWER AUDIT" in guard
 
-    assert agent._is_tableish_question(
-        "What additional experiments were conducted to evaluate adversarial robustness?"
-    )
+    after_audit_guard = already_checked_text + [
+        type(
+            "Turn",
+            (),
+            {
+                "action": negative.to_call(),
+                "observation": type(
+                    "Obs",
+                    (),
+                    {
+                        "ok": False,
+                        "payload": {"final_guard": True, "final_guard_type": "negative_answer_audit"},
+                        "error": "NEGATIVE ANSWER AUDIT: decide whether to inspect more evidence.",
+                    },
+                )(),
+            },
+        )()
+    ]
+    assert agent._final_guard_message(
+        "What additional experiments were conducted to evaluate adversarial robustness?",
+        negative,
+        after_audit_guard,
+    ) is None
+
     assert agent._looks_like_negative_answer("No, the method was not tested on 30B models.")
 
 
