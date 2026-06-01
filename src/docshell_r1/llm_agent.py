@@ -14,8 +14,10 @@ import requests
 
 from docshell_r1.actions import ACTION_NAMES, Action, ActionParser
 from docshell_r1.episode import EpisodeWorkspace
+from docshell_r1.mmlong import AnswerContext, parse_answer_context
 from docshell_r1.schema import AgentResult, AgentTurn, EvidenceRef, ToolObservation
 from docshell_r1.tools import ToolExecutor, parse_evidence_ref
+from docshell_r1.vision_client import VisionClient, VisionClientConfig
 from docshell_r1.workspace import DocumentWorkspace
 
 
@@ -63,6 +65,24 @@ TABLE_SEARCH(query, top_k=5) -> {query, results:[{table_id, page, caption, path,
 READ_TABLE(table_id, max_chars=12000) -> {table_id, page, path, caption, text, flattened_rows, truncated}
   Read one MinerU table file. Use flattened_rows to map row/column headers into explicit key=value facts. If a question asks for exact cells, answer from flattened_rows when possible.
 
+LIST_VISUALS(page_id=None, kind=None, query=None, top_k=20) -> {visuals:[{visual_id,page_id,kind,bbox,crop_path,caption,nearby_text,vlm_caption,preview}]}
+  List visual records from visual_index.jsonl. Kinds include page, image, table, figure, chart, icon_group, layout, unknown.
+
+VISUAL_SEARCH(query, top_k=10) -> {results:[...]}
+  Search visual captions/summaries/OCR/nearby text plus page summaries and table/chart facts. Use for photo, chart, icon, layout, and counting questions.
+
+READ_VISUAL(visual_id, detail="auto") -> {visual_id,page_id,kind,bbox,crop_path,...,image_paths}
+  Read one visual record and attach the crop image in vision mode. Use detail="page_context" when spatial context matters.
+
+MAKE_CONTACT_SHEET(visual_ids, cols=4, label=True) -> {contact_sheet_path, visual_ids, image_paths}
+  Build a labeled sheet from multiple visual candidates. Use for counting and selecting among many figures/icons/photos.
+
+TABLE_FACT_SEARCH(query, top_k=10) -> {results:[{table_id,page_id,visual_id,caption,source,score,snippet}]}
+  Search structured table facts from MinerU or visual extraction.
+
+READ_TABLE_FACTS(table_id) -> {table_id,page_id,source,caption,rows,facts,visual_id}
+  Read structured table facts. Prefer this when the answer is a row/column label rather than just a numeric cell.
+
 ## Filesystem (episode workspace, writable)
 
 WRITE_FILE(path, content, overwrite=True) -> {path, bytes}
@@ -93,8 +113,8 @@ READ_REGION(region_id) -> {region_id, page_id, kind, bbox, text, score}
 
 ## Image / table / chart
 
-CROP(page_id, bbox_or_region_id) -> {page_id, bbox, crop_path}
-  Render a 2x PNG from the original PDF. bbox_or_region_id is either a region id (str) or [x0, y0, x1, y1] in PDF points. PNG saved to crops/. You cannot see it — only useful when a downstream VLM step will consume it.
+CROP(page_id, bbox_or_region_id=None, dpi=144, margin=0, mode="tight") -> {page_id, bbox, crop_path, dpi, mode}
+  Render a PNG from the original PDF. mode can be tight, context, page_width, or full_page. In vision mode, the crop image is attached to the observation.
 
 READ_CROP(crop_path) -> {crop_path, width, height, mode}
   Returns image METADATA only (width / height / mode). Does NOT return pixels; you cannot inspect visual content with it. Skip unless you need the dimensions.
@@ -124,6 +144,9 @@ VERIFY_CLAIM(claim, evidence_refs) -> same shape as VERIFY, plus persists the cl
 VERIFY_COMPLETENESS(question, evidence_refs=None, notes=None) -> {complete, coverage, note_count, evidence_ref_count, missing_hint}
   Coarse coverage check before FINAL. "complete" iff coverage >= 0.35 AND (notes present OR refs present). If complete=false, do at least one more SEARCH_TEXT / READ_PAGE round before finalizing.
 
+VERIFY_MMLONG_FINAL(question, answer, answer_format, evidence_refs=None, visual_refs=None) -> {ok, normalized_answer, warnings}
+  Deterministic MMLong answer-format and evidence sanity check. Use before FINAL when answer_format is known.
+
 ABSTAIN(reason, checked_refs=None) -> TERMINAL {reason, checked_refs, unanswerable: true}
   Use only when the document genuinely lacks the answer AFTER thorough search.
 
@@ -145,28 +168,27 @@ Rules:
 - End with FINAL(...). Be terse in reasoning; let the actions speak.
 """
 
-# Vision-enabled variant: replaces the Modality section to enable image observations.
 SYSTEM_PROMPT_VISION = SYSTEM_PROMPT.replace(
     "# Modality\nYou are a TEXT-ONLY model. You cannot see images. CROP / READ_CROP / EXTRACT_CHART do NOT give you visual content. For figures/charts/tables rely on captions, surrounding paragraphs, and EXTRACT_TABLE markdown.\n\n(NOTE: this paragraph is overridden by SYSTEM_PROMPT_VISION when vision_enabled=True.)",
     """# Modality
-You ARE a multimodal model with vision. When you call CROP, READ_CROP, EXTRACT_TABLE, or EXTRACT_CHART, the resulting region/page is rendered as a PNG and attached to the next observation — you will literally see the image. Use this aggressively for:
-  - image-rendered tables (numbers visible only as pixels)
-  - charts / figures (bars, lines, scatter)
-  - equations / schematics
+You ARE the multimodal controller. Tool observations may attach page, crop, visual, or contact-sheet images; inspect them directly and keep driving the tool loop.
 
-# Recommended pattern for visual content
-SEARCH_TEXT(query) -> LIST_REGIONS(page_id, region_type="table"/"figure"/"chart")
-  -> CROP(page_id, region_id)      # next observation contains the image
-  -> describe what you see in the figure/table
-  -> MAKE_NOTE("<your description with exact numbers/labels>", evidence_refs=["p<page>:<region_id>"])
-  -> FINAL(answer, refs)
+# MMLong visual strategy
+- Always retrieve before answering: combine SEARCH_TEXT, VISUAL_SEARCH, TABLE_SEARCH/TABLE_FACT_SEARCH, then read the best evidence.
+- For figures/photos/icons/layout questions, use VISUAL_SEARCH -> READ_VISUAL or CROP(..., mode="context", dpi=216/300).
+- For counting/selection questions, use LIST_VISUALS/VISUAL_SEARCH and MAKE_CONTACT_SHEET, then count selected labeled items.
+- For tables, prefer READ_TABLE/READ_TABLE_FACTS; if structure is absent, inspect a high-DPI visual crop.
+- For charts, inspect the chart image and write exact visible labels/values into MAKE_NOTE before FINAL.
+- For possible Not answerable questions, do a negative audit: check text, visual summaries, table/chart facts, and at least one relevant page/visual before saying Not answerable.
+- Before FINAL, prefer VERIFY_MMLONG_FINAL(question, answer, answer_format, evidence_refs, visual_refs) when answer_format is known.
 
-Important: PyMuPDF text extraction misses image-rendered tables and chart pixel content. If a question asks for a specific number, plot value, or table cell, prefer CROP over reading text alone."""
+Important: do not answer from nearby-but-mismatched evidence. If a chart/table contains only partial conditions, answer Not answerable rather than inferring."""
 )
 
 
 @dataclass
 class LLMConfig:
+    provider: str = "openai_compatible"
     model: str = "deepseek-chat"
     api_base: str = "https://api.deepseek.com/v1"
     api_key_env: str = "DEEPSEEK_API_KEY"
@@ -193,6 +215,7 @@ class LLMDocShellAgent:
         config: LLMConfig | None = None,
         max_steps: int = 16,
         max_obs_chars: int = 3000,
+        answer_context: dict[str, Any] | AnswerContext | None = None,
     ):
         self.workspace = workspace
         self.episode = episode or EpisodeWorkspace.create(workspace.root / "_episode_default")
@@ -202,11 +225,20 @@ class LLMDocShellAgent:
         self.max_steps = max_steps
         self.max_obs_chars = max_obs_chars
         self._image_budget = self.config.max_images_per_episode  # decrement as we attach images
-        self._api_key = os.environ.get(self.config.api_key_env, "").strip()
-        if not self._api_key:
-            raise RuntimeError(
-                f"Missing API key. Set env var ${self.config.api_key_env} before running."
+        self.answer_context = answer_context if isinstance(answer_context, AnswerContext) else parse_answer_context(answer_context)
+        self.client = VisionClient(
+            VisionClientConfig(
+                provider=self.config.provider,
+                model=self.config.model,
+                api_base=self.config.api_base,
+                api_key_env=self.config.api_key_env,
+                temperature=self.config.temperature,
+                max_tokens=self.config.max_tokens,
+                timeout_s=self.config.timeout_s,
+                max_retries=self.config.max_retries,
+                retry_backoff_s=self.config.retry_backoff_s,
             )
+        )
 
     def answer(self, question: str) -> AgentResult:
         turns: list[AgentTurn] = []
@@ -370,8 +402,10 @@ class LLMDocShellAgent:
 
     def _initial_user_prompt(self, question: str, overview_preview: str) -> str:
         page_count = self.workspace.manifest.page_count
+        context = f"{self.answer_context.to_prompt()}\n\n" if self.answer_context else ""
         return (
             f"# Question\n{question}\n\n"
+            f"{context}"
             f"# Document\n- pages: {page_count}\n- manifest: manifest.json\n\n"
             f"# overview.md (first lines)\n{overview_preview}\n\n"
             "Start by selecting one action."
@@ -752,38 +786,5 @@ class LLMDocShellAgent:
             body = body[:max_chars].rstrip() + " ..."
         return body
 
-    def _chat(self, messages: list[dict[str, str]]) -> str:
-        url = self.config.api_base.rstrip("/") + "/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Content-Type": "application/json",
-        }
-        body = {
-            "model": self.config.model,
-            "messages": messages,
-            "stream": False,
-        }
-        # GPT-5 family (and other reasoning models) use a different param surface
-        # than chat models: max_completion_tokens replaces max_tokens, temperature
-        # is rejected, and a reasoning_effort knob controls hidden chain-of-thought tokens.
-        model_lc = (self.config.model or "").lower()
-        is_reasoning = model_lc.startswith("gpt-5") or model_lc.startswith("o1") or model_lc.startswith("o3") or model_lc.startswith("o4")
-        if is_reasoning:
-            body["max_completion_tokens"] = self.config.max_tokens
-            body["reasoning_effort"] = "minimal"
-        else:
-            body["max_tokens"] = self.config.max_tokens
-            body["temperature"] = self.config.temperature
-        last_err: Exception | None = None
-        for attempt in range(self.config.max_retries):
-            try:
-                resp = requests.post(url, headers=headers, json=body, timeout=self.config.timeout_s)
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:500]}")
-                data = resp.json()
-                return data["choices"][0]["message"]["content"]
-            except Exception as exc:  # noqa: BLE001
-                last_err = exc
-                if attempt < self.config.max_retries - 1:
-                    time.sleep(self.config.retry_backoff_s * (attempt + 1))
-        raise RuntimeError(f"DeepSeek API call failed after retries: {last_err}")
+    def _chat(self, messages: list[dict[str, Any]]) -> str:
+        return self.client.chat(messages)

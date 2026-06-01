@@ -2,7 +2,7 @@ from pathlib import Path
 
 import fitz
 
-from docshell_r1.cli import _ensure_workspace
+from docshell_r1.cli import _ensure_mmlong_workspace, _ensure_workspace
 from docshell_r1.hybrid_selector import Candidate, HybridSelector
 from docshell_r1.llm_agent import LLMConfig
 from docshell_r1.mineru_answerer import MinerUMarkdownAnswerer
@@ -155,3 +155,47 @@ def test_workspace_without_mineru_markdown_still_builds(tmp_path):
     ws = _ensure_workspace(mineru_root, paper_id, tmp_path / "runs" / "workspaces" / paper_id)
     assert (ws.root / "manifest.json").exists()
     assert not (ws.root / "mineru" / "paper.md").exists()
+
+
+def test_mmlong_workspace_uses_pdf_documents_and_mineru_sidecar(tmp_path):
+    docs_dir = tmp_path / "data" / "documents"
+    docs_dir.mkdir(parents=True)
+    doc_id = "Example Report.pdf"
+    _make_pdf(docs_dir / doc_id)
+
+    mineru_root = tmp_path / "mineru_raw"
+    mineru_id = "Example Report"
+    auto = mineru_root / mineru_id / "auto"
+    auto.mkdir(parents=True)
+    (auto / f"{mineru_id}.md").write_text("MMLong MinerU text mentions market share.", encoding="utf-8")
+    (auto / f"{mineru_id}_content_list.json").write_text(
+        """
+        [
+          {
+            "type": "table",
+            "table_caption": ["Table A: Market share"],
+            "table_body": "<table><tr><th>Year</th><th>Share</th></tr><tr><td>2024</td><td>58%</td></tr></table>",
+            "table_footnote": [],
+            "bbox": [10, 20, 30, 40],
+            "page_idx": 0,
+            "img_path": "images/table-a.jpg"
+          }
+        ]
+        """,
+        encoding="utf-8",
+    )
+
+    ws = _ensure_mmlong_workspace(
+        docs_dir=docs_dir,
+        mineru_root=mineru_root,
+        doc_id=doc_id,
+        ws_dir=tmp_path / "runs" / "workspaces" / "Example_Report",
+    )
+
+    assert (ws.root / "manifest.json").exists()
+    assert (ws.root / "mmlong" / "doc_id").read_text(encoding="utf-8").strip() == doc_id
+    assert (ws.root / "mineru" / "paper.md").exists()
+    assert (ws.root / "mineru" / "tables" / "index.md").exists()
+    table_text = (ws.root / "mineru" / "tables" / "table_001.md").read_text(encoding="utf-8")
+    assert "Table A: Market share" in table_text
+    assert "Share=58%" in table_text

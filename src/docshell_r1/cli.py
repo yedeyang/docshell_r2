@@ -16,6 +16,7 @@ from docshell_r1.agent import HeuristicDocShellAgent
 from docshell_r1.episode import EpisodeWorkspace
 from docshell_r1.hybrid_selector import Candidate, HybridSelector, candidate_from_agent
 from docshell_r1.llm_agent import LLMConfig, LLMDocShellAgent
+from docshell_r1.mmlong import AnswerContext, load_mmlong_samples, normalize_mmlong_answer
 from docshell_r1.metrics import exact_match, token_f1
 from docshell_r1.mineru_answerer import (
     MinerUMarkdownAnswerer,
@@ -26,11 +27,13 @@ from docshell_r1.prc_answers import normalize_answer_for_category
 from docshell_r1.rewards import dense_reward
 from docshell_r1.sft import export_heuristic_sft
 from docshell_r1.tools import ToolExecutor
+from docshell_r1.vision_client import VisionClient, VisionClientConfig
+from docshell_r1.visual_workspace import build_visual_index
 from docshell_r1.workspace import DocumentWorkspace
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="docshell-r1")
+    parser = argparse.ArgumentParser(prog="docshell-r2")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     build = sub.add_parser("build", help="Build a document workspace from a PDF.")
@@ -100,6 +103,58 @@ def main() -> None:
     )
     _add_agent_flags(batch)
 
+    mmlong_ws = sub.add_parser(
+        "build-mmlong-workspaces",
+        help="Build v15-style document workspaces for MMLongBench-Doc PDFs, attaching MinerU sidecars when available.",
+    )
+    mmlong_ws.add_argument(
+        "--data-root",
+        default="/workspace/ydy/MMLongBench-Doc",
+        help="MMLongBench-Doc repo root or its data/ directory.",
+    )
+    mmlong_ws.add_argument(
+        "--samples-path",
+        default="",
+        help="Optional samples.json path. Defaults to <data-root>/data/samples.json or <data-root>/samples.json.",
+    )
+    mmlong_ws.add_argument(
+        "--mineru-root",
+        default="/workspace/ydy/MMLongBench-Doc/mineru_raw",
+        help="Optional MinerU root containing <pdf-stem>/auto/<pdf-stem>.md and *_content_list.json.",
+    )
+    mmlong_ws.add_argument(
+        "--runs-root",
+        default="runs/mmlong_v15_workspace",
+        help="Output root. Workspaces are written under <runs-root>/workspaces/<pdf-stem>/.",
+    )
+    mmlong_ws.add_argument("--doc-id", action="append", default=[], help="Specific MMLong doc_id to build; repeatable.")
+    mmlong_ws.add_argument("--limit-docs", type=int, default=0, help="If >0, build only the first N selected documents.")
+    mmlong_ws.add_argument("--skip-existing", action="store_true", help="Reuse existing manifest.json workspaces.")
+    mmlong_ws.add_argument("--image-zoom", type=float, default=1.5)
+    mmlong_ws.add_argument("--thumb-zoom", type=float, default=0.25)
+    mmlong_ws.add_argument("--build-visual-index", action="store_true", help="Build visual_index/page_summaries/table_facts sidecars.")
+    mmlong_ws.add_argument("--visual-dpi", type=int, default=300)
+    mmlong_ws.add_argument("--summary-provider", choices=["openai_compatible", "anthropic"], default="openai_compatible")
+    mmlong_ws.add_argument("--summary-model", default="", help="Optional VLM model for offline page/visual summaries.")
+    mmlong_ws.add_argument("--summary-api-base", default="")
+    mmlong_ws.add_argument("--summary-api-key-env", default="")
+    mmlong_ws.add_argument("--force-visual-index", action="store_true")
+
+    batch_mmlong = sub.add_parser(
+        "batch-mmlong",
+        help="Batch-run a VLM-native agent over MMLongBench-Doc samples and emit eval_mmlong_predictions.py-compatible JSONL.",
+    )
+    batch_mmlong.add_argument("--samples-path", required=True)
+    batch_mmlong.add_argument("--workspaces-root", required=True)
+    batch_mmlong.add_argument("--runs-root", required=True)
+    batch_mmlong.add_argument("--out", required=True)
+    batch_mmlong.add_argument("--limit-docs", type=int, default=0)
+    batch_mmlong.add_argument("--limit-questions", type=int, default=0)
+    batch_mmlong.add_argument("--skip-existing", action="store_true")
+    batch_mmlong.add_argument("--concurrency", type=int, default=1)
+    batch_mmlong.add_argument("--diagnostic-evidence-pages", action="store_true")
+    _add_agent_flags(batch_mmlong)
+
     args = parser.parse_args()
     if args.cmd == "build":
         ws = DocumentWorkspace.build(args.pdf, args.out, args.image_zoom, args.thumb_zoom)
@@ -134,10 +189,15 @@ def main() -> None:
         print(json.dumps({"result": result.to_json(), "scores": scores}, ensure_ascii=False, indent=2))
     elif args.cmd == "batch-prc":
         _run_batch_prc(args)
+    elif args.cmd == "build-mmlong-workspaces":
+        _run_build_mmlong_workspaces(args)
+    elif args.cmd == "batch-mmlong":
+        _run_batch_mmlong(args)
 
 
 def _add_agent_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--agent", choices=["heuristic", "llm"], default="heuristic")
+    p.add_argument("--provider", choices=["openai_compatible", "anthropic"], default="openai_compatible")
     p.add_argument("--model", default="deepseek-chat")
     p.add_argument("--api-base", default="https://api.deepseek.com/v1")
     p.add_argument("--api-key-env", default="DEEPSEEK_API_KEY")
@@ -154,9 +214,15 @@ def _add_agent_flags(p: argparse.ArgumentParser) -> None:
                    help="Hard ceiling on total images per question (cost guard).")
 
 
-def _make_agent(args: argparse.Namespace, ws: DocumentWorkspace, episode: EpisodeWorkspace):
+def _make_agent(
+    args: argparse.Namespace,
+    ws: DocumentWorkspace,
+    episode: EpisodeWorkspace,
+    answer_context: AnswerContext | dict | None = None,
+):
     if getattr(args, "agent", "heuristic") == "llm":
         config = LLMConfig(
+            provider=getattr(args, "provider", "openai_compatible"),
             model=args.model,
             api_base=args.api_base,
             api_key_env=args.api_key_env,
@@ -167,7 +233,7 @@ def _make_agent(args: argparse.Namespace, ws: DocumentWorkspace, episode: Episod
             max_images_per_obs=getattr(args, "max_images_per_obs", 2),
             max_images_per_episode=getattr(args, "max_images_per_episode", 40),
         )
-        return LLMDocShellAgent(ws, episode=episode, config=config, max_steps=args.max_steps)
+        return LLMDocShellAgent(ws, episode=episode, config=config, max_steps=args.max_steps, answer_context=answer_context)
     return HeuristicDocShellAgent(ws, episode=episode)
 
 
@@ -256,6 +322,137 @@ def _bump(counter: dict, lock: threading.Lock, total: int, paper_id: str, part_i
         f"[{i}/{total}] {paper_id} q{part_idx} [{category}] {status} turns={turns} t={elapsed:.1f}s",
         file=sys.stderr,
     )
+
+
+def _run_batch_mmlong(args: argparse.Namespace) -> None:
+    samples = load_mmlong_samples(args.samples_path, limit_questions=args.limit_questions, limit_docs=args.limit_docs)
+    workspaces_root = Path(args.workspaces_root).resolve()
+    runs_root = Path(args.runs_root).resolve()
+    episodes_root = runs_root / "episodes"
+    out_path = Path(args.out).resolve()
+    runs_root.mkdir(parents=True, exist_ok=True)
+    episodes_root.mkdir(parents=True, exist_ok=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    done = _load_mmlong_done(out_path) if args.skip_existing else set()
+    if done:
+        before = len(samples)
+        samples = [sample for sample in samples if (sample.get("doc_id"), sample.get("question")) not in done]
+        print(f"[batch-mmlong] resume: skip {before - len(samples)} already-emitted rows", file=sys.stderr)
+
+    out_lock = threading.Lock()
+    counter = {"done": 0}
+    counter_lock = threading.Lock()
+    total = len(samples)
+
+    def emit(row: dict[str, object]) -> None:
+        with out_lock:
+            with out_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                f.flush()
+
+    def process_one(idx_sample: tuple[int, dict]) -> None:
+        idx, sample = idx_sample
+        doc_id = str(sample["doc_id"])
+        question = str(sample["question"])
+        answer_format = str(sample.get("answer_format", ""))
+        ws_dir = workspaces_root / _mmlong_workspace_id(doc_id)
+        episode = EpisodeWorkspace.create(episodes_root / _mmlong_workspace_id(doc_id) / f"q{idx:04d}")
+        context = AnswerContext(
+            doc_id=doc_id,
+            question=question,
+            answer_format=answer_format,
+            evidence_sources=_coerce_str_list(sample.get("evidence_sources")),
+            evidence_pages=_coerce_int_list(sample.get("evidence_pages")) if args.diagnostic_evidence_pages else [],
+            diagnostic=bool(args.diagnostic_evidence_pages),
+        )
+        t0 = time.time()
+        row: dict[str, object]
+        try:
+            ws = DocumentWorkspace.load(ws_dir)
+            agent_args = argparse.Namespace(**vars(args))
+            if getattr(agent_args, "agent", "heuristic") == "heuristic":
+                agent_args.agent = "llm"
+            if not getattr(agent_args, "vision", False):
+                agent_args.vision = True
+            agent = _make_agent(agent_args, ws, episode, answer_context=context)
+            result = agent.answer(question)
+            gen_answer = normalize_mmlong_answer(result.answer, answer_format, result.unanswerable)
+            row = {
+                "doc_id": doc_id,
+                "question": question,
+                "answer_format": answer_format,
+                "gen_answer": gen_answer,
+                "raw_answer": result.answer,
+                "unanswerable": result.unanswerable,
+                "evidence_refs": [ref.to_json() for ref in result.evidence_refs],
+                "visual_refs": _collect_visual_refs_from_trace(result.to_json()),
+                "trace_path": str(episode.file("trace.json")),
+                "error": "",
+            }
+            status = "OK"
+        except Exception as exc:  # noqa: BLE001
+            row = {
+                "doc_id": doc_id,
+                "question": question,
+                "answer_format": answer_format,
+                "gen_answer": "",
+                "raw_answer": "",
+                "unanswerable": False,
+                "evidence_refs": [],
+                "visual_refs": [],
+                "trace_path": str(episode.file("trace.json")),
+                "error": str(exc),
+            }
+            status = f"FAIL: {exc}"
+        emit(row)
+        with counter_lock:
+            counter["done"] += 1
+            done_i = counter["done"]
+        print(f"[{done_i}/{total}] {doc_id} fmt={answer_format} {status} t={time.time() - t0:.1f}s", file=sys.stderr)
+
+    if args.concurrency <= 1:
+        for item in enumerate(samples, start=1):
+            process_one(item)
+    else:
+        with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
+            futures = [ex.submit(process_one, item) for item in enumerate(samples, start=1)]
+            for fut in as_completed(futures):
+                fut.result()
+
+
+def _load_mmlong_done(out_path: Path) -> set[tuple[str, str]]:
+    if not out_path.exists():
+        return set()
+    done = set()
+    for line in out_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+            done.add((str(row.get("doc_id", "")), str(row.get("question", ""))))
+        except Exception:  # noqa: BLE001
+            continue
+    return done
+
+
+def _collect_visual_refs_from_trace(result_json: dict[str, object]) -> list[str]:
+    refs: list[str] = []
+    seen = set()
+    for turn in result_json.get("turns", []) if isinstance(result_json.get("turns"), list) else []:
+        if not isinstance(turn, dict):
+            continue
+        payload = ((turn.get("observation") or {}).get("payload") if isinstance(turn.get("observation"), dict) else {}) or {}
+        if not isinstance(payload, dict):
+            continue
+        for key in ("visual_id", "visual_ids"):
+            value = payload.get(key)
+            values = value if isinstance(value, list) else [value]
+            for item in values:
+                if item and str(item) not in seen:
+                    seen.add(str(item))
+                    refs.append(str(item))
+    return refs
 
 
 def _load_prc_gold(path: Path, limit_papers: int) -> list[dict]:
@@ -398,6 +595,7 @@ def _write_final_json(episode: EpisodeWorkspace, answer: str, category: str) -> 
 
 def _llm_config_from_args(args: argparse.Namespace) -> LLMConfig:
     return LLMConfig(
+        provider=getattr(args, "provider", "openai_compatible"),
         model=args.model,
         api_base=args.api_base,
         api_key_env=args.api_key_env,
@@ -442,9 +640,215 @@ def _ensure_workspace(mineru_root: Path, doc_id: str, ws_dir: Path) -> DocumentW
     return ws
 
 
+def _run_build_mmlong_workspaces(args: argparse.Namespace) -> None:
+    data_root = Path(args.data_root).resolve()
+    data_dir = _resolve_mmlong_data_dir(data_root)
+    docs_dir = data_dir / "documents"
+    samples_path = Path(args.samples_path).resolve() if args.samples_path else _default_mmlong_samples_path(data_dir)
+    mineru_root = Path(args.mineru_root).resolve() if args.mineru_root else None
+    runs_root = Path(args.runs_root).resolve()
+    workspaces_root = runs_root / "workspaces"
+    runs_root.mkdir(parents=True, exist_ok=True)
+    workspaces_root.mkdir(parents=True, exist_ok=True)
+    summary_client = _summary_client_from_args(args) if getattr(args, "summary_model", "") else None
+
+    doc_ids = _select_mmlong_doc_ids(docs_dir, samples_path, args.doc_id, args.limit_docs)
+    print(
+        f"[build-mmlong-workspaces] docs={len(doc_ids)} docs_dir={docs_dir} mineru_root={mineru_root}",
+        file=sys.stderr,
+    )
+
+    rows: list[dict[str, object]] = []
+    for idx, doc_id in enumerate(doc_ids, start=1):
+        ws_id = _mmlong_workspace_id(doc_id)
+        ws_dir = workspaces_root / ws_id
+        t0 = time.time()
+        try:
+            ws = _ensure_mmlong_workspace(
+                docs_dir=docs_dir,
+                mineru_root=mineru_root,
+                doc_id=doc_id,
+                ws_dir=ws_dir,
+                image_zoom=args.image_zoom,
+                thumb_zoom=args.thumb_zoom,
+                skip_existing=args.skip_existing,
+                build_visual=bool(getattr(args, "build_visual_index", False)),
+                visual_dpi=int(getattr(args, "visual_dpi", 300)),
+                force_visual=bool(getattr(args, "force_visual_index", False)),
+                summary_client=summary_client,
+            )
+            row = _mmlong_workspace_summary(ws, doc_id, mineru_root, ws_id)
+            row["status"] = "ok"
+            row["elapsed_sec"] = round(time.time() - t0, 3)
+        except Exception as exc:  # noqa: BLE001
+            row = {
+                "doc_id": doc_id,
+                "workspace_id": ws_id,
+                "workspace_dir": str(ws_dir),
+                "status": "error",
+                "error": str(exc),
+                "elapsed_sec": round(time.time() - t0, 3),
+            }
+        rows.append(row)
+        status = row["status"]
+        pages = row.get("page_count", "?")
+        mineru = "mineru" if row.get("has_mineru_markdown") else "no-mineru"
+        tables = row.get("table_count", 0)
+        print(f"[{idx}/{len(doc_ids)}] {doc_id} {status} pages={pages} {mineru} tables={tables}", file=sys.stderr)
+
+    summary_path = runs_root / "workspace_index.json"
+    summary = {
+        "data_root": str(data_root),
+        "data_dir": str(data_dir),
+        "docs_dir": str(docs_dir),
+        "samples_path": str(samples_path) if samples_path.exists() else "",
+        "mineru_root": str(mineru_root) if mineru_root else "",
+        "runs_root": str(runs_root),
+        "workspaces_root": str(workspaces_root),
+        "build_visual_index": bool(getattr(args, "build_visual_index", False)),
+        "total": len(rows),
+        "ok": sum(1 for row in rows if row.get("status") == "ok"),
+        "error": sum(1 for row in rows if row.get("status") != "ok"),
+        "items": rows,
+    }
+    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+
+
+def _ensure_mmlong_workspace(
+    docs_dir: Path,
+    mineru_root: Path | None,
+    doc_id: str,
+    ws_dir: Path,
+    image_zoom: float = 1.5,
+    thumb_zoom: float = 0.25,
+    skip_existing: bool = False,
+    build_visual: bool = False,
+    visual_dpi: int = 300,
+    force_visual: bool = False,
+    summary_client: VisionClient | None = None,
+) -> DocumentWorkspace:
+    pdf_path = docs_dir / doc_id
+    if not pdf_path.exists():
+        raise FileNotFoundError(f"Missing MMLong PDF: {pdf_path}")
+
+    manifest = ws_dir / "manifest.json"
+    if manifest.exists() and skip_existing:
+        if mineru_root:
+            _ensure_mineru_sidecar(mineru_root, Path(doc_id).stem, ws_dir)
+        _ensure_mmlong_overview_line(ws_dir, doc_id)
+        ws = DocumentWorkspace.load(ws_dir)
+        if build_visual:
+            build_visual_index(ws, visual_dpi=visual_dpi, force=force_visual, summary_client=summary_client)
+        return ws
+
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    ws = DocumentWorkspace.build(pdf_path, ws_dir, image_zoom=image_zoom, thumb_zoom=thumb_zoom)
+    if mineru_root:
+        _ensure_mineru_sidecar(mineru_root, Path(doc_id).stem, ws_dir)
+    _ensure_mmlong_overview_line(ws_dir, doc_id)
+    ws = DocumentWorkspace.load(ws_dir)
+    if build_visual:
+        build_visual_index(ws, visual_dpi=visual_dpi, force=force_visual, summary_client=summary_client)
+    return ws
+
+
+def _resolve_mmlong_data_dir(data_root: Path) -> Path:
+    if (data_root / "documents").is_dir():
+        return data_root
+    if (data_root / "data" / "documents").is_dir():
+        return data_root / "data"
+    raise FileNotFoundError(f"Cannot find MMLong documents under {data_root} or {data_root / 'data'}")
+
+
+def _default_mmlong_samples_path(data_dir: Path) -> Path:
+    return data_dir / "samples.json"
+
+
+def _select_mmlong_doc_ids(docs_dir: Path, samples_path: Path, requested: list[str], limit_docs: int) -> list[str]:
+    if requested:
+        doc_ids = requested
+    elif samples_path.exists():
+        samples = json.loads(samples_path.read_text(encoding="utf-8", errors="replace"))
+        seen: set[str] = set()
+        doc_ids = []
+        for sample in samples:
+            doc_id = str(sample.get("doc_id") or "").strip()
+            if doc_id and doc_id not in seen:
+                seen.add(doc_id)
+                doc_ids.append(doc_id)
+    else:
+        doc_ids = sorted(path.name for path in docs_dir.glob("*.pdf"))
+
+    if limit_docs > 0:
+        doc_ids = doc_ids[:limit_docs]
+    return doc_ids
+
+
+def _mmlong_workspace_id(doc_id: str) -> str:
+    stem = Path(doc_id).stem
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._")
+    return clean or "document"
+
+
+def _ensure_mmlong_overview_line(ws_dir: Path, doc_id: str) -> None:
+    overview = ws_dir / "overview.md"
+    line = f"- `mmlong/doc_id` | MMLongBench-Doc source document: {doc_id}"
+    meta_dir = ws_dir / "mmlong"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    (meta_dir / "doc_id").write_text(doc_id + "\n", encoding="utf-8")
+    if overview.exists():
+        text = overview.read_text(encoding="utf-8", errors="replace")
+        if line not in text:
+            overview.write_text(text.rstrip() + "\n" + line + "\n", encoding="utf-8")
+
+
+def _mmlong_workspace_summary(
+    ws: DocumentWorkspace,
+    doc_id: str,
+    mineru_root: Path | None,
+    workspace_id: str,
+) -> dict[str, object]:
+    table_index = ws.root / "mineru" / "tables" / "index.md"
+    table_count = 0
+    if table_index.exists():
+        table_count = sum(1 for line in table_index.read_text(encoding="utf-8", errors="replace").splitlines() if line.startswith("| table_"))
+    stem = Path(doc_id).stem
+    return {
+        "doc_id": doc_id,
+        "workspace_id": workspace_id,
+        "workspace_dir": str(ws.root),
+        "pdf_path": str(ws.manifest.pdf_path),
+        "page_count": ws.manifest.page_count,
+        "has_mineru_markdown": (ws.root / "mineru" / "paper.md").exists(),
+        "has_mineru_tables": table_index.exists(),
+        "table_count": table_count,
+        "mineru_doc_root": str(mineru_root / stem) if mineru_root and (mineru_root / stem).exists() else "",
+        "has_visual_index": (ws.root / "visual_index.jsonl").exists(),
+    }
+
+
+def _summary_client_from_args(args: argparse.Namespace) -> VisionClient:
+    provider = getattr(args, "summary_provider", "openai_compatible")
+    model = getattr(args, "summary_model", "")
+    api_base = getattr(args, "summary_api_base", "") or ("https://api.anthropic.com" if provider == "anthropic" else "https://api.openai.com/v1")
+    api_key_env = getattr(args, "summary_api_key_env", "") or ("ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY")
+    return VisionClient(
+        VisionClientConfig(
+            provider=provider,
+            model=model,
+            api_base=api_base,
+            api_key_env=api_key_env,
+            temperature=0.0,
+            max_tokens=700,
+        )
+    )
+
+
 def _ensure_mineru_sidecar(mineru_root: Path, doc_id: str, ws_dir: Path) -> None:
     md_path = mineru_markdown_path(mineru_root, doc_id)
     if not md_path.exists():
+        _ensure_mineru_table_sidecar(mineru_root, doc_id, ws_dir)
         return
     sidecar_dir = ws_dir / "mineru"
     sidecar_dir.mkdir(parents=True, exist_ok=True)
@@ -675,6 +1079,31 @@ def _safe_int(value: object, default: int) -> int:
         return int(str(value))
     except Exception:  # noqa: BLE001
         return default
+
+
+def _coerce_str_list(value: object) -> list[str]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, list):
+        return [str(item) for item in value]
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value.replace("'", '"'))
+            if isinstance(parsed, list):
+                return [str(item) for item in parsed]
+        except Exception:
+            return [value]
+    return [str(value)]
+
+
+def _coerce_int_list(value: object) -> list[int]:
+    out: list[int] = []
+    for item in _coerce_str_list(value):
+        try:
+            out.append(int(item))
+        except Exception:
+            continue
+    return out
 
 
 def _augment_question_for_category(question: str, category: str) -> str:

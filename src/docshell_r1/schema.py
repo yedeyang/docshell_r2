@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 BBox = tuple[float, float, float, float]
 RegionKind = Literal["text", "table", "figure", "chart", "unknown"]
+VisualKind = Literal["page", "image", "table", "figure", "chart", "icon_group", "layout", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -123,6 +124,160 @@ class TextLine:
             "text": self.text,
             "bbox": list(self.bbox) if self.bbox else None,
         }
+
+
+@dataclass(frozen=True)
+class VisualRecord:
+    visual_id: str
+    page_id: int
+    kind: VisualKind
+    bbox: BBox
+    crop_path: str
+    caption: str = ""
+    nearby_text: str = ""
+    ocr_text: str = ""
+    vlm_caption: str = ""
+    entities: list[str] = field(default_factory=list)
+    numbers: list[str] = field(default_factory=list)
+    source: str = "heuristic"
+    score: float = 0.0
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "visual_id": self.visual_id,
+            "page_id": self.page_id,
+            "kind": self.kind,
+            "bbox": list(self.bbox),
+            "crop_path": self.crop_path,
+            "caption": self.caption,
+            "nearby_text": self.nearby_text,
+            "ocr_text": self.ocr_text,
+            "vlm_caption": self.vlm_caption,
+            "entities": self.entities,
+            "numbers": self.numbers,
+            "source": self.source,
+            "score": self.score,
+        }
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> "VisualRecord":
+        return cls(
+            visual_id=str(data["visual_id"]),
+            page_id=int(data["page_id"]),
+            kind=data.get("kind", "unknown"),
+            bbox=tuple(float(x) for x in data["bbox"]),  # type: ignore[arg-type]
+            crop_path=str(data["crop_path"]),
+            caption=str(data.get("caption", "")),
+            nearby_text=str(data.get("nearby_text", "")),
+            ocr_text=str(data.get("ocr_text", "")),
+            vlm_caption=str(data.get("vlm_caption", "")),
+            entities=[str(x) for x in data.get("entities", [])],
+            numbers=[str(x) for x in data.get("numbers", [])],
+            source=str(data.get("source", "heuristic")),
+            score=float(data.get("score", 0.0)),
+        )
+
+
+@dataclass(frozen=True)
+class PageSummary:
+    page_id: int
+    text_summary: str = ""
+    visual_summary: str = ""
+    important_terms: list[str] = field(default_factory=list)
+    visual_ids: list[str] = field(default_factory=list)
+    table_ids: list[str] = field(default_factory=list)
+    chart_ids: list[str] = field(default_factory=list)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "page_id": self.page_id,
+            "text_summary": self.text_summary,
+            "visual_summary": self.visual_summary,
+            "important_terms": self.important_terms,
+            "visual_ids": self.visual_ids,
+            "table_ids": self.table_ids,
+            "chart_ids": self.chart_ids,
+        }
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> "PageSummary":
+        return cls(
+            page_id=int(data["page_id"]),
+            text_summary=str(data.get("text_summary", "")),
+            visual_summary=str(data.get("visual_summary", "")),
+            important_terms=[str(x) for x in data.get("important_terms", [])],
+            visual_ids=[str(x) for x in data.get("visual_ids", [])],
+            table_ids=[str(x) for x in data.get("table_ids", [])],
+            chart_ids=[str(x) for x in data.get("chart_ids", [])],
+        )
+
+
+@dataclass(frozen=True)
+class TableFact:
+    table_id: str
+    page_id: int
+    source: str = "heuristic"
+    caption: str = ""
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    facts: list[str] = field(default_factory=list)
+    visual_id: str = ""
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "table_id": self.table_id,
+            "page_id": self.page_id,
+            "source": self.source,
+            "caption": self.caption,
+            "rows": self.rows,
+            "facts": self.facts,
+            "visual_id": self.visual_id,
+        }
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> "TableFact":
+        return cls(
+            table_id=str(data["table_id"]),
+            page_id=int(data.get("page_id") or 0),
+            source=str(data.get("source", "heuristic")),
+            caption=str(data.get("caption", "")),
+            rows=list(data.get("rows", [])),
+            facts=[str(x) for x in data.get("facts", [])],
+            visual_id=str(data.get("visual_id", "")),
+        )
+
+
+@dataclass(frozen=True)
+class ChartFact:
+    chart_id: str
+    page_id: int
+    title: str = ""
+    series: list[dict[str, Any]] = field(default_factory=list)
+    visible_values: list[dict[str, Any]] = field(default_factory=list)
+    facts: list[str] = field(default_factory=list)
+    visual_id: str = ""
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "chart_id": self.chart_id,
+            "page_id": self.page_id,
+            "title": self.title,
+            "series": self.series,
+            "visible_values": self.visible_values,
+            "facts": self.facts,
+            "visual_id": self.visual_id,
+        }
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> "ChartFact":
+        return cls(
+            chart_id=str(data["chart_id"]),
+            page_id=int(data.get("page_id") or 0),
+            title=str(data.get("title", "")),
+            series=list(data.get("series", [])),
+            visible_values=list(data.get("visible_values", [])),
+            facts=[str(x) for x in data.get("facts", [])],
+            visual_id=str(data.get("visual_id", "")),
+        )
 
 
 @dataclass(frozen=True)

@@ -15,8 +15,10 @@ from PIL import Image
 
 from docshell_r1.actions import Action, ActionParser
 from docshell_r1.episode import EpisodeWorkspace
+from docshell_r1.mmlong import verify_mmlong_final
 from docshell_r1.schema import AgentBlackboard, EvidenceNote, EvidenceRef, ToolObservation
 from docshell_r1.text import best_snippet, keyword_score, normalize_answer
+from docshell_r1.visual_workspace import load_chart_facts, load_page_summaries, load_table_facts, load_visual_records
 from docshell_r1.workspace import DocumentWorkspace
 
 
@@ -295,24 +297,208 @@ class ToolExecutor:
             "truncated": truncated,
         }
 
-    def _tool_crop(self, page_id: int, bbox_or_region_id: Any) -> dict[str, Any]:
+    def _tool_list_visuals(
+        self,
+        page_id: int | None = None,
+        kind: str | None = None,
+        query: str | None = None,
+        top_k: int = 20,
+    ) -> dict[str, Any]:
+        records = load_visual_records(self.workspace.root)
+        if page_id is not None:
+            records = [record for record in records if record.page_id == int(page_id)]
+        if kind:
+            records = [record for record in records if record.kind == kind]
+        scored = []
+        for record in records:
+            haystack = _visual_haystack(record.to_json())
+            score = keyword_score(query or "", haystack) if query else float(record.score)
+            if query and score <= 0:
+                continue
+            row = record.to_json()
+            row["match_score"] = score
+            row["preview"] = best_snippet(haystack, query or record.caption or record.nearby_text) if haystack else ""
+            scored.append(row)
+        scored.sort(key=lambda item: item.get("match_score", 0), reverse=True)
+        return {"page_id": page_id, "kind": kind, "query": query, "visuals": scored[: int(top_k)]}
+
+    def _tool_visual_search(self, query: str, top_k: int = 10) -> dict[str, Any]:
+        results: list[dict[str, Any]] = []
+        for record in load_visual_records(self.workspace.root):
+            haystack = _visual_haystack(record.to_json())
+            score = keyword_score(query, haystack)
+            if score > 0:
+                row = record.to_json()
+                row.update({"score": score, "snippet": best_snippet(haystack, query), "result_type": "visual"})
+                results.append(row)
+        for summary in load_page_summaries(self.workspace.root):
+            haystack = "\n".join([summary.text_summary, summary.visual_summary, " ".join(summary.important_terms)])
+            score = keyword_score(query, haystack)
+            if score > 0:
+                results.append({
+                    "result_type": "page_summary",
+                    "page_id": summary.page_id,
+                    "score": score,
+                    "snippet": best_snippet(haystack, query),
+                    "visual_ids": summary.visual_ids,
+                })
+        for fact in load_table_facts(self.workspace.root):
+            haystack = "\n".join([fact.caption, *fact.facts, json.dumps(fact.rows, ensure_ascii=False)])
+            score = keyword_score(query, haystack)
+            if score > 0:
+                results.append({
+                    "result_type": "table_fact",
+                    "table_id": fact.table_id,
+                    "page_id": fact.page_id,
+                    "visual_id": fact.visual_id,
+                    "score": score,
+                    "snippet": best_snippet(haystack, query),
+                })
+        for fact in load_chart_facts(self.workspace.root):
+            haystack = "\n".join([fact.title, *fact.facts, json.dumps(fact.visible_values, ensure_ascii=False)])
+            score = keyword_score(query, haystack)
+            if score > 0:
+                results.append({
+                    "result_type": "chart_fact",
+                    "chart_id": fact.chart_id,
+                    "page_id": fact.page_id,
+                    "visual_id": fact.visual_id,
+                    "score": score,
+                    "snippet": best_snippet(haystack, query),
+                })
+        results.sort(key=lambda item: item.get("score", 0), reverse=True)
+        return {"query": query, "results": results[: int(top_k)]}
+
+    def _tool_read_visual(self, visual_id: str, detail: str = "auto") -> dict[str, Any]:
+        records = {record.visual_id: record for record in load_visual_records(self.workspace.root)}
+        if visual_id not in records:
+            raise ValueError(f"Unknown visual_id: {visual_id}")
+        record = records[visual_id]
+        payload = record.to_json()
+        image_paths = [str(self.workspace.root / record.crop_path)]
+        if detail == "page_context":
+            image_paths.append(str(self.workspace.page_path(record.page_id)))
+        payload["image_paths"] = image_paths
+        return payload
+
+    def _tool_make_contact_sheet(self, visual_ids: list[str], cols: int = 4, label: bool = True) -> dict[str, Any]:
+        records = {record.visual_id: record for record in load_visual_records(self.workspace.root)}
+        selected = [records[visual_id] for visual_id in visual_ids if visual_id in records]
+        if not selected:
+            raise ValueError("No known visual_ids supplied.")
+        out_dir = self.workspace.root / "contact_sheets"
+        out_dir.mkdir(exist_ok=True)
+        cols = max(1, int(cols))
+        thumb_w, thumb_h = 360, 280
+        rows = (len(selected) + cols - 1) // cols
+        sheet = Image.new("RGB", (cols * thumb_w, rows * thumb_h), "white")
+        from PIL import ImageDraw
+
+        draw = ImageDraw.Draw(sheet)
+        for idx, record in enumerate(selected):
+            img = Image.open(self.workspace.root / record.crop_path).convert("RGB")
+            img.thumbnail((thumb_w - 16, thumb_h - 36 if label else thumb_h - 16))
+            x = (idx % cols) * thumb_w + 8
+            y = (idx // cols) * thumb_h + (28 if label else 8)
+            sheet.paste(img, (x, y))
+            if label:
+                draw.text((x, (idx // cols) * thumb_h + 8), record.visual_id, fill=(0, 0, 0))
+        out_path = out_dir / f"contact_{abs(hash(tuple(visual_ids))) % 10_000_000}.png"
+        sheet.save(out_path)
+        return {
+            "visual_ids": [record.visual_id for record in selected],
+            "contact_sheet_path": str(out_path),
+            "image_paths": [str(out_path)],
+            "cols": cols,
+        }
+
+    def _tool_table_fact_search(self, query: str, top_k: int = 10) -> dict[str, Any]:
+        scored = []
+        for fact in load_table_facts(self.workspace.root):
+            haystack = "\n".join([fact.table_id, fact.caption, *fact.facts, json.dumps(fact.rows, ensure_ascii=False)])
+            score = keyword_score(query, haystack)
+            if score <= 0:
+                continue
+            scored.append({
+                "table_id": fact.table_id,
+                "page_id": fact.page_id,
+                "visual_id": fact.visual_id,
+                "caption": fact.caption,
+                "source": fact.source,
+                "score": score,
+                "snippet": best_snippet(haystack, query),
+            })
+        scored.sort(key=lambda item: item["score"], reverse=True)
+        return {"query": query, "results": scored[: int(top_k)]}
+
+    def _tool_read_table_facts(self, table_id: str) -> dict[str, Any]:
+        for fact in load_table_facts(self.workspace.root):
+            if fact.table_id == table_id:
+                payload = fact.to_json()
+                if fact.visual_id:
+                    records = {record.visual_id: record for record in load_visual_records(self.workspace.root)}
+                    record = records.get(fact.visual_id)
+                    if record:
+                        payload["image_paths"] = [str(self.workspace.root / record.crop_path)]
+                return payload
+        raise ValueError(f"Unknown table fact: {table_id}")
+
+    def _tool_verify_mmlong_final(
+        self,
+        question: str,
+        answer: str,
+        answer_format: str,
+        evidence_refs: list[Any] | None = None,
+        visual_refs: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        payload = verify_mmlong_final(answer, answer_format, evidence_refs=evidence_refs, visual_refs=visual_refs)
+        payload["question"] = question
+        return payload
+
+    def _tool_crop(
+        self,
+        page_id: int,
+        bbox_or_region_id: Any = None,
+        dpi: int = 144,
+        margin: float = 0.0,
+        mode: str = "tight",
+    ) -> dict[str, Any]:
         page_id = int(page_id)
-        bbox = self._resolve_bbox(page_id, bbox_or_region_id)
+        page = self.workspace.pages[page_id]
+        if mode == "full_page" or bbox_or_region_id is None:
+            bbox = (0.0, 0.0, page.width, page.height)
+        else:
+            bbox = self._resolve_bbox(page_id, bbox_or_region_id)
+        if mode == "page_width":
+            bbox = (0.0, bbox[1], page.width, bbox[3])
+        if mode == "context" and margin <= 0:
+            margin = 36.0
+        if margin:
+            bbox = (
+                max(0.0, bbox[0] - float(margin)),
+                max(0.0, bbox[1] - float(margin)),
+                min(page.width, bbox[2] + float(margin)),
+                min(page.height, bbox[3] + float(margin)),
+            )
         out_dir = self.workspace.root / "crops"
         out_dir.mkdir(exist_ok=True)
-        crop_path = out_dir / f"page_{page_id:04d}_{_bbox_slug(bbox)}.png"
+        crop_path = out_dir / f"page_{page_id:04d}_{_bbox_slug(bbox)}_{int(dpi)}dpi.png"
 
         # Use original PDF coordinates so crops are geometrically faithful.
         doc = fitz.open(self.workspace.manifest.pdf_path)
-        page = doc[page_id - 1]
+        pdf_page = doc[page_id - 1]
         rect = fitz.Rect(*bbox)
-        pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), clip=rect, alpha=False)
+        scale = int(dpi) / 72.0
+        pix = pdf_page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=rect, alpha=False)
         pix.save(crop_path)
+        doc.close()
         return {
             "page_id": page_id,
             "bbox": list(bbox),
             "crop_path": str(crop_path),
             "image_paths": [str(crop_path)],
+            "dpi": int(dpi),
+            "mode": mode,
         }
 
     def _tool_read_crop(self, crop_path: str) -> dict[str, Any]:
@@ -691,6 +877,21 @@ def _expand_table_query(query: str) -> str:
         if re.search(pattern, query, flags=re.IGNORECASE):
             extra.append(words)
     return " ".join([query, *extra])
+
+
+def _visual_haystack(row: dict[str, Any]) -> str:
+    return "\n".join(
+        [
+            str(row.get("visual_id", "")),
+            str(row.get("kind", "")),
+            str(row.get("caption", "")),
+            str(row.get("nearby_text", "")),
+            str(row.get("ocr_text", "")),
+            str(row.get("vlm_caption", "")),
+            " ".join(str(x) for x in row.get("entities", []) or []),
+            " ".join(str(x) for x in row.get("numbers", []) or []),
+        ]
+    )
 
 
 def _bbox_slug(bbox: tuple[float, float, float, float]) -> str:

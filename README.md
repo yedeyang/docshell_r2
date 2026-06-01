@@ -47,6 +47,15 @@ state:
 For MMLongBench-style evaluation, build one document workspace per PDF and one
 episode workspace per question.
 
+## Experiment Logs
+
+- [MMLongBench-Doc multimodal experiment log](docs/MMLONG_EXPERIMENT_LOG.md)
+  records the DocShell-R2 VLM-native implementation, Claude/GPT gateway checks,
+  visual workspace build, 25-question pilot, full 1082-question run, scores,
+  artifacts, and next optimization targets.
+- [PRC-Bench experiment log](docs/PRC_BENCH_EXPERIMENT_LOG.md) records the
+  earlier DocShell-R1 PRC-Bench adaptation and iterations.
+
 ## Tool Language
 
 Supported v1 actions:
@@ -104,4 +113,3 @@ Output is a JSONL whose rows match what `PRC-Bench/eval.py --pred_path` consumes
 written under `runs/prc_bench/episodes/<id>/q<NNN>/{trace.json, final.json}`.
 For `Claim_Verification` questions the agent is instructed to answer `True` /
 `False`, and a post-processor coerces common synonyms back to that vocabulary.
-

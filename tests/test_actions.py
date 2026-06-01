@@ -27,5 +27,12 @@ def test_new_workspace_actions_parse():
         "MAKE_NOTE('fact', ['p1'])",
         "VERIFY_COMPLETENESS('q', ['p1'])",
         "ABSTAIN('not found', ['p1'])",
+        "LIST_VISUALS(page_id=1, kind='figure')",
+        "VISUAL_SEARCH('Eiffel Tower', top_k=3)",
+        "READ_VISUAL('p0001_page')",
+        "MAKE_CONTACT_SHEET(['p0001_page'], cols=1)",
+        "TABLE_FACT_SEARCH('Cladder')",
+        "READ_TABLE_FACTS('table_001')",
+        "VERIFY_MMLONG_FINAL('q', '42', 'Int', ['p1'], ['p0001_page'])",
     ]:
         assert ActionParser().parse(call).name
