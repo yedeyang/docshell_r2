@@ -81,8 +81,10 @@ class VisionClient:
             "model": self.config.model,
             "messages": converted,
             "max_tokens": self.config.max_tokens,
-            "temperature": self.config.temperature,
         }
+        model_lc = (self.config.model or "").lower()
+        if "opus-4-8" not in model_lc and "sonnet-4-8" not in model_lc:
+            body["temperature"] = self.config.temperature
         if system_parts:
             body["system"] = "\n\n".join(system_parts)
         data = self._post_json(url, headers, body)

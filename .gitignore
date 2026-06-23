@@ -2,3 +2,4 @@ runs/
 .conda/
 *.pyc
 __pycache__/
+src/docshell_r2.egg-info/

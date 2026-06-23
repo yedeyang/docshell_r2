@@ -29,6 +29,7 @@ from docshell_r1.sft import export_heuristic_sft
 from docshell_r1.tools import ToolExecutor
 from docshell_r1.vision_client import VisionClient, VisionClientConfig
 from docshell_r1.visual_workspace import build_visual_index
+from docshell_r1.mineru_workspace import apply_mineru_overlay
 from docshell_r1.workspace import DocumentWorkspace
 
 
@@ -740,6 +741,8 @@ def _ensure_mmlong_workspace(
         ws = DocumentWorkspace.load(ws_dir)
         if build_visual:
             build_visual_index(ws, visual_dpi=visual_dpi, force=force_visual, summary_client=summary_client)
+        if mineru_root:
+            apply_mineru_overlay(ws, mineru_root)
         return ws
 
     ws_dir.mkdir(parents=True, exist_ok=True)
@@ -750,6 +753,8 @@ def _ensure_mmlong_workspace(
     ws = DocumentWorkspace.load(ws_dir)
     if build_visual:
         build_visual_index(ws, visual_dpi=visual_dpi, force=force_visual, summary_client=summary_client)
+        if mineru_root:
+            apply_mineru_overlay(ws, mineru_root)
     return ws
 
 
