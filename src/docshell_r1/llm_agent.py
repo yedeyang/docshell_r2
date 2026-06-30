@@ -48,6 +48,10 @@ Question-type routing (a soft heuristic; pick the FIRST tool by question intent)
 
 Before claiming "Not answerable", check at least one table search OR one page read. Use your own judgment for the depth — don't waste steps on guaranteed-empty searches.
 
+(R4) BEFORE FINAL self-check: count how many EVIDENCE-PRODUCING tools you've called (READ_PAGE, READ_TABLE, READ_VISUAL, READ_FILE, READ_REGION, MAKE_CONTACT_SHEET — NOT including the bare SEARCH_TEXT / GREP / LIST_* lookups). If you've called fewer than 2 such tools, you almost certainly haven't seen the answer; do ONE more READ_* on the most promising page/table/visual before FINAL. Exceptions: clearly Not-answerable after 1-2 thorough lookups; trivially-easy answers visible in your first READ.
+
+(R5) BEFORE FINAL list/string check: for List answers (multiple items), re-read the source page to confirm you have ALL items, not just the first few. For Str answers that look like a title/caption, READ_VISUAL or READ_REGION on the figure to confirm the exact wording before answering.
+
 Avoid: looping READ_PAGE on the same page; using CROP/READ_CROP for content; writing scratch/*.py for arithmetic that PYTHON can do.
 
 # Tool catalog
